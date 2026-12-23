@@ -275,6 +275,38 @@ async function handleQuote(request, env) {
 
 /* ------------------------------- page ----------------------------- */
 
+async function handleAddress(request, env) {
+  const url = new URL(request.url);
+  const pc = clean(url.searchParams.get("postcode") || "");
+  if (!pc) return json({ error: "A postcode is required." }, 400);
+  if (!env.ADDRESS_API_KEY) return json({ addresses: [], configured: false });
+
+  let r;
+  try {
+    r = await fetch(
+      "https://api.getaddress.io/find/" + encodeURIComponent(pc) + "?expand=true&api-key=" + encodeURIComponent(String(env.ADDRESS_API_KEY).trim()),
+      { headers: { accept: "application/json" } }
+    );
+  } catch {
+    return json({ error: "Could not reach the address service." }, 502);
+  }
+
+  if (!r.ok) {
+    let d = "";
+    try { d = await r.text(); } catch { d = ""; }
+    return json({ error: "Address lookup " + r.status + ": " + d.slice(0, 160) }, 502);
+  }
+
+  const data = await r.json();
+  const list = (data.addresses || []).map((a) => ({
+    line: [a.line_1, a.line_2, a.line_3, a.line_4].filter(Boolean).join(", "),
+    town: a.town || a.locality || "",
+    postcode: a.postcode || ""
+  })).filter((a) => a.line);
+
+  return json({ addresses: list, configured: true });
+}
+
 function renderPage() {
   const c = WORKER_CONFIG;
   const tel = "tel:" + String(c.phoneDisplay).replace(/[^0-9+]/g, "");
@@ -531,10 +563,12 @@ footer .brand{color:#fff;margin-bottom:10px}
       <div class="field">
         <label for="calcFromLine">Collection address</label>
         <input id="calcFromLine" type="text" autocomplete="off" placeholder="Building number and street">
+        <div class="suggest" id="fromAddrSuggest"></div>
       </div>
       <div class="field">
         <label for="calcToLine">Delivery address</label>
         <input id="calcToLine" type="text" autocomplete="off" placeholder="Building number and street">
+        <div class="suggest" id="toAddrSuggest"></div>
       </div>
     </div>
 
@@ -861,7 +895,34 @@ footer .brand{color:#fff;margin-bottom:10px}
   function showError(msg) { var b = $("jsError"); if (b) { b.style.display = "block"; b.textContent = msg; } }
 
   /* ---------- postcode autocomplete ---------- */
-  function attachPostcode(inputId, suggestId, townId, key) {
+  function loadAddresses(pc, addrId, addrListId) {
+    var input = $(addrId), list = $(addrListId);
+    if (!input || !list) { return; }
+    list.innerHTML = "";
+    list.style.display = "none";
+    fetch("/api/address?postcode=" + encodeURIComponent(pc))
+      .then(function (r) { return r.json(); })
+      .then(function (d) {
+        var items = (d && d.addresses) || [];
+        if (!items.length) { return; }
+        items.slice(0, 15).forEach(function (a) {
+          var b = document.createElement("button");
+          b.type = "button";
+          b.textContent = a.line + (a.town ? ", " + a.town : "");
+          b.addEventListener("click", function () {
+            input.value = a.line;
+            list.style.display = "none";
+            list.innerHTML = "";
+            update();
+          });
+          list.appendChild(b);
+        });
+        list.style.display = "block";
+      })
+      .catch(function () {});
+  }
+
+  function attachPostcode(inputId, suggestId, townId, key, addrId, addrListId) {
     var input = $(inputId), list = $(suggestId), town = $(townId), timer = null;
 
     function close() { list.style.display = "none"; list.innerHTML = ""; }
@@ -881,6 +942,7 @@ footer .brand{color:#fff;margin-bottom:10px}
           syncForm();
         })
         .catch(function () { town.textContent = "Postcode found"; });
+      loadAddresses(pc, addrId, addrListId);
     }
 
     input.addEventListener("input", function () {
@@ -1115,8 +1177,8 @@ footer .brand{color:#fff;margin-bottom:10px}
     $("preferredDate").value = d; $("preferredDate").min = d;
     $("year").textContent = String(new Date().getFullYear());
 
-    attachPostcode("calcFrom", "fromSuggest", "fromTown", "from");
-    attachPostcode("calcTo", "toSuggest", "toTown", "to");
+    attachPostcode("calcFrom", "fromSuggest", "fromTown", "from", "calcFromLine", "fromAddrSuggest");
+    attachPostcode("calcTo", "toSuggest", "toTown", "to", "calcToLine", "toAddrSuggest");
 
     $("calcBtn").addEventListener("click", recalcRoute);
     $("quoteForm").addEventListener("submit", submitQuote);
@@ -1182,6 +1244,9 @@ export default {
     }
     if (request.method === "GET" && url.pathname === "/sitemap.xml") {
       return new Response(sitemapXml(), { headers: { "content-type": "application/xml; charset=utf-8" } });
+    }
+    if (request.method === "GET" && url.pathname === "/api/address") {
+      return handleAddress(request, env);
     }
     if (request.method === "POST" && url.pathname === "/api/route") {
       return handleRoute(request, env);
