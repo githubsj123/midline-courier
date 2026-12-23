@@ -276,6 +276,8 @@ function renderPage() {
 <title>Midline Courier — Pre-booked LWB High-Top Courier &amp; Man &amp; Van, Wolverhampton</title>
 <meta name="description" content="Pre-booked LWB high-top courier and man &amp; van service based in Wolverhampton. West Midlands same-day and UK-wide runs. Hire-and-reward and goods-in-transit insurance held. Book at least 48 hours ahead.">
 <meta name="theme-color" content="#0b1b2b">
+<link rel="icon" href="data:image/svg+xml,%3Csvg%20xmlns='http://www.w3.org/2000/svg'%20viewBox='0%200%2064%2064'%3E%3Crect%20width='64'%20height='64'%20rx='12'%20fill='%230b1b2b'/%3E%3Cpath%20d='M14%2046V18h7l11%2015%2011-15h7v28h-7V30l-11%2015-11-15v16z'%20fill='%23f5a623'/%3E%3C/svg%3E">
+<link rel="apple-touch-icon" href="data:image/svg+xml,%3Csvg%20xmlns='http://www.w3.org/2000/svg'%20viewBox='0%200%2064%2064'%3E%3Crect%20width='64'%20height='64'%20rx='12'%20fill='%230b1b2b'/%3E%3Cpath%20d='M14%2046V18h7l11%2015%2011-15h7v28h-7V30l-11%2015-11-15v16z'%20fill='%23f5a623'/%3E%3C/svg%3E">
 <style>
   :root{
     --ink:#0b1b2b;
