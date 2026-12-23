@@ -3,21 +3,21 @@
  * Pre-booked LWB High-Top Courier & Man & Van — Wolverhampton, West Midlands, UK-wide.
  *
  * Routes:
- *   GET  /            -> marketing + quote page
- *   GET  /robots.txt  -> crawler rules
- *   GET  /sitemap.xml -> sitemap
- *   POST /api/route   -> { from, to } -> { miles, minutes, collectionMiles, collectionFee }
+ *   GET  /            -> marketing + instant quote page with live route map
+ *   GET  /robots.txt
+ *   GET  /sitemap.xml
+ *   POST /api/route   -> { from, to } -> { miles, minutes, collectionMiles, collectionFee, geometry }
  *   POST /api/quote   -> multipart/form-data -> emails the quote request via Resend
  *   *                 -> 404
  *
- * Secrets (Worker secrets — never sent to the browser):
- *   ORS_API_KEY, RESEND_API_KEY, QUOTE_FROM_EMAIL, QUOTE_TO_EMAIL
+ * Secrets: ORS_API_KEY, RESEND_API_KEY, QUOTE_FROM_EMAIL, QUOTE_TO_EMAIL
+ *
+ * NOTE ON THE INLINE CLIENT SCRIPT: it lives inside a template literal, so any
+ * backslash escape (\n, \d, \s) is consumed by the Worker before the browser sees
+ * it. The client script therefore contains no backslashes at all — use
+ * String.fromCharCode(10), [0-9], and literal characters instead.
  */
 
-/* ------------------------------------------------------------------ *
- * WORKER_CONFIG — the single place to edit pricing and contact details.
- * Serialised into the client script so the calculator stays in sync.
- * ------------------------------------------------------------------ */
 const WORKER_CONFIG = {
   basePostcode: "WV1 1AA",
   freeCollectionRadiusMiles: 25,
@@ -36,13 +36,14 @@ const WORKER_CONFIG = {
 };
 
 const SITE_URL = "https://midlinecourier.co.uk";
-const METRES_PER_MILE = 1609.344;
+const MPM = 1609.344;
+const ORS_URL = "https://api.heigit.org/openrouteservice/v2/directions/driving-car/json";
 
 /* ----------------------------- helpers ---------------------------- */
 
-function json(body, status = 200) {
+function json(body, status) {
   return new Response(JSON.stringify(body), {
-    status,
+    status: status || 200,
     headers: {
       "content-type": "application/json; charset=utf-8",
       "cache-control": "no-store",
@@ -50,114 +51,120 @@ function json(body, status = 200) {
   });
 }
 
-function cleanPostcode(value) {
-  return String(value || "").replace(/\s+/g, "").toUpperCase();
+function clean(pc) {
+  return String(pc || "").replace(/[^A-Za-z0-9]/g, "").toUpperCase();
 }
 
-async function geocodePostcode(postcode) {
-  const cleaned = cleanPostcode(postcode);
-  if (!cleaned) throw new Error("A postcode is required.");
-
-  const res = await fetch(
-    "https://api.postcodes.io/postcodes/" + encodeURIComponent(cleaned),
-    { headers: { accept: "application/json" } }
-  );
-
-  if (!res.ok) {
-    throw new Error("We could not find the postcode " + String(postcode).trim() + ".");
+async function geocode(pc) {
+  const c = clean(pc);
+  if (!c) throw new Error("A postcode is required.");
+  const r = await fetch("https://api.postcodes.io/postcodes/" + encodeURIComponent(c), {
+    headers: { accept: "application/json" },
+  });
+  if (!r.ok) throw new Error("We could not find the postcode " + String(pc).trim() + ".");
+  const d = await r.json();
+  const x = d && d.result;
+  if (!x || typeof x.longitude !== "number" || typeof x.latitude !== "number") {
+    throw new Error("We could not find the postcode " + String(pc).trim() + ".");
   }
-
-  const data = await res.json();
-  const result = data && data.result;
-  if (
-    !result ||
-    typeof result.longitude !== "number" ||
-    typeof result.latitude !== "number"
-  ) {
-    throw new Error("We could not find the postcode " + String(postcode).trim() + ".");
-  }
-
-  return [result.longitude, result.latitude];
+  return [x.longitude, x.latitude];
 }
 
-async function drivingRoute(coordinates, env) {
-  if (!env.ORS_API_KEY) {
-    throw new Error("Routing is not configured on this Worker.");
-  }
-
-  const res = await fetch(
-    "https://api.heigit.org/openrouteservice/v2/directions/driving-car/json",
-    {
-      method: "POST",
-      headers: {
-        Authorization: env.ORS_API_KEY,
-        "Content-Type": "application/json",
-        accept: "application/json",
-      },
-      body: JSON.stringify({ coordinates }),
+async function drive(coords, env) {
+  if (!env.ORS_API_KEY) throw new Error("Routing is not configured on this Worker.");
+  const r = await fetch(ORS_URL, {
+    method: "POST",
+    headers: {
+      Authorization: String(env.ORS_API_KEY || "").trim(),
+      "Content-Type": "application/json",
+      accept: "application/json",
+    },
+    body: JSON.stringify({ coordinates: coords }),
+  });
+  if (!r.ok) {
+    let detail = "";
+    try {
+      detail = await r.text();
+    } catch {
+      detail = "";
     }
-  );
-
-  if (!res.ok) {
-    throw new Error("The routing service could not calculate this journey.");
+    throw new Error("ORS " + r.status + ": " + detail.slice(0, 160));
   }
-
-  const data = await res.json();
-  const summary = data && data.routes && data.routes[0] && data.routes[0].summary;
-  if (!summary || typeof summary.distance !== "number") {
-    throw new Error("The routing service could not calculate this journey.");
-  }
-
+  const d = await r.json();
+  const route = d && d.routes && d.routes[0];
+  const s = route && route.summary;
+  if (!s || typeof s.distance !== "number") throw new Error("ORS returned no route summary.");
   return {
-    miles: summary.distance / METRES_PER_MILE,
-    minutes: (summary.duration || 0) / 60,
+    miles: s.distance / MPM,
+    minutes: (s.duration || 0) / 60,
+    geometry: decodePolyline(route.geometry || ""),
   };
+}
+
+/** Decode an ORS encoded polyline into [[lat, lng], ...] for Leaflet. */
+function decodePolyline(str) {
+  const out = [];
+  if (!str) return out;
+  let i = 0;
+  let lat = 0;
+  let lng = 0;
+  while (i < str.length) {
+    let b;
+    let shift = 0;
+    let result = 0;
+    do {
+      b = str.charCodeAt(i++) - 63;
+      result |= (b & 0x1f) << shift;
+      shift += 5;
+    } while (b >= 0x20);
+    lat += result & 1 ? ~(result >> 1) : result >> 1;
+    shift = 0;
+    result = 0;
+    do {
+      b = str.charCodeAt(i++) - 63;
+      result |= (b & 0x1f) << shift;
+      shift += 5;
+    } while (b >= 0x20);
+    lng += result & 1 ? ~(result >> 1) : result >> 1;
+    out.push([lat / 1e5, lng / 1e5]);
+  }
+  return out;
 }
 
 /* --------------------------- POST /api/route ---------------------- */
 
 async function handleRoute(request, env) {
-  let payload;
+  let p;
   try {
-    payload = await request.json();
+    p = await request.json();
   } catch {
     return json({ error: "Expected a JSON body with { from, to }." }, 400);
   }
-
-  const from = payload && payload.from;
-  const to = payload && payload.to;
-
-  if (!cleanPostcode(from) || !cleanPostcode(to)) {
+  const from = p && p.from;
+  const to = p && p.to;
+  if (!clean(from) || !clean(to)) {
     return json({ error: "Both a collection and a delivery postcode are required." }, 400);
   }
 
   try {
-    const [start, collection] = await Promise.all([
-      geocodePostcode(WORKER_CONFIG.basePostcode),
-      geocodePostcode(from),
-    ]);
-    const destination = await geocodePostcode(to);
+    const pair = await Promise.all([geocode(WORKER_CONFIG.basePostcode), geocode(from)]);
+    const dest = await geocode(to);
+    const both = await Promise.all([drive([pair[0], pair[1]], env), drive([pair[1], dest], env)]);
 
-    const [positioning, journey] = await Promise.all([
-      drivingRoute([start, collection], env),
-      drivingRoute([collection, destination], env),
-    ]);
-
-    const collectionMiles = positioning.miles;
-    const chargeableMiles = Math.max(
-      0,
-      collectionMiles - WORKER_CONFIG.freeCollectionRadiusMiles
-    );
-    const collectionFee = chargeableMiles * WORKER_CONFIG.deadheadRatePerMile;
+    const cm = both[0].miles;
+    const fee = Math.max(0, cm - WORKER_CONFIG.freeCollectionRadiusMiles) * WORKER_CONFIG.deadheadRatePerMile;
 
     return json({
-      miles: Math.round(journey.miles * 10) / 10,
-      minutes: Math.round(journey.minutes),
-      collectionMiles: Math.round(collectionMiles * 10) / 10,
-      collectionFee: Math.round(collectionFee * 100) / 100,
+      miles: Math.round(both[1].miles * 10) / 10,
+      minutes: Math.round(both[1].minutes),
+      collectionMiles: Math.round(cm * 10) / 10,
+      collectionFee: Math.round(fee * 100) / 100,
+      geometry: both[1].geometry,
+      collectionPoint: [pair[1][1], pair[1][0]],
+      deliveryPoint: [dest[1], dest[0]],
     });
-  } catch (error) {
-    return json({ error: error.message || "Route calculation failed." }, 502);
+  } catch (e) {
+    return json({ error: e.message || "Route calculation failed." }, 502);
   }
 }
 
@@ -175,59 +182,67 @@ async function handleQuote(request, env) {
     return json({ error: "Expected multipart/form-data." }, 400);
   }
 
-  const field = (key) => {
-    const value = form.get(key);
-    return typeof value === "string" ? value.trim() : "";
+  const f = (k) => {
+    const v = form.get(k);
+    return typeof v === "string" ? v.trim() : "";
   };
 
-  const name = field("name");
-  const phone = field("phone");
-  const email = field("email");
+  const name = f("name");
+  const phone = f("phone");
+  const collection = f("collection");
+  const delivery = f("delivery");
 
-  if (!name || !phone) {
-    return json({ error: "A name and a contact phone number are required." }, 400);
+  const missing = [];
+  if (!name) missing.push("name");
+  if (!phone) missing.push("phone number");
+  if (!clean(collection)) missing.push("collection postcode");
+  if (!clean(delivery)) missing.push("delivery postcode");
+  if (missing.length) {
+    return json({ error: "Please provide your " + missing.join(", ") + "." }, 400);
+  }
+  if (clean(phone).length < 10) {
+    return json({ error: "Please enter a valid UK phone number." }, 400);
   }
 
-  const collection = field("collection");
-  const delivery = field("delivery");
-  const subject =
-    "Quote request — " +
-    (collection || "collection TBC") +
-    " to " +
-    (delivery || "delivery TBC");
-
-  const lines = [
+  const subject = "Quote request — " + collection + " to " + delivery;
+  const text = [
     "New quote request from the Midline Courier website.",
     "",
     "Name: " + name,
     "Phone: " + phone,
-    "Email: " + (email || "not supplied"),
+    "Email: " + (f("email") || "not supplied"),
     "",
-    "Collection postcode: " + (collection || "not supplied"),
-    "Delivery postcode: " + (delivery || "not supplied"),
-    "Preferred date: " + (field("preferredDate") || "not supplied"),
-    "Preferred time: " + (field("preferredTime") || "not supplied"),
+    "COLLECTION",
+    "  Address: " + (f("collectionLine") || "not supplied"),
+    "  Postcode: " + collection,
+    "  Town: " + (f("collectionTown") || "not supplied"),
     "",
-    "Job type: " + (field("jobType") || "not supplied"),
-    "Loading help: " + (field("loading") || "not supplied"),
-    "Extra drops: " + (field("extraDrops") || "0"),
-    "Central London Congestion Charge: " + (field("congestion") || "no"),
+    "DELIVERY",
+    "  Address: " + (f("deliveryLine") || "not supplied"),
+    "  Postcode: " + delivery,
+    "  Town: " + (f("deliveryTown") || "not supplied"),
     "",
-    "Road miles: " + (field("miles") || "not calculated"),
-    "Estimated drive time (minutes): " + (field("minutes") || "not calculated"),
-    "Collection positioning miles: " + (field("collectionMiles") || "0"),
-    "Collection positioning fee: " + (field("collectionFee") || "£0"),
-    "Indicative estimate: " + (field("estimate") || "not calculated"),
+    "Preferred date: " + (f("preferredDate") || "not supplied"),
+    "Preferred time: " + (f("preferredTime") || "not supplied"),
+    "Job type: " + (f("jobType") || "not supplied"),
+    "Loading help: " + (f("loading") || "not supplied"),
+    "Extra drops: " + (f("extraDrops") || "0"),
+    "Congestion Charge: " + (f("congestion") || "no"),
+    "",
+    "Road miles: " + (f("miles") || "not calculated"),
+    "Drive time (minutes): " + (f("minutes") || "not calculated"),
+    "Collection positioning: " + (f("collectionMiles") || "0") + " mi / " + (f("collectionFee") || "£0"),
+    "Indicative estimate: " + (f("estimate") || "not calculated"),
     "",
     "Notes:",
-    field("notes") || "(none)",
+    f("notes") || "(none)",
     "",
     "Sent from midlinecourier.co.uk",
-  ];
+  ].join("\n");
 
-  let res;
+  let r;
   try {
-    res = await fetch("https://api.resend.com/emails", {
+    r = await fetch("https://api.resend.com/emails", {
       method: "POST",
       headers: {
         Authorization: "Bearer " + env.RESEND_API_KEY,
@@ -236,31 +251,23 @@ async function handleQuote(request, env) {
       body: JSON.stringify({
         from: env.QUOTE_FROM_EMAIL,
         to: [env.QUOTE_TO_EMAIL],
+        reply_to: f("email") || undefined,
         subject,
-        text: lines.join("\n"),
+        text,
       }),
     });
   } catch {
-    return json(
-      { error: "We could not reach the email service. Please use WhatsApp instead." },
-      502
-    );
+    return json({ error: "We could not reach the email service. Please use WhatsApp instead." }, 502);
   }
 
-  if (!res.ok) {
-    let detail = "";
+  if (!r.ok) {
+    let d = "";
     try {
-      detail = await res.text();
+      d = await r.text();
     } catch {
-      detail = "";
+      d = "";
     }
-    return json(
-      {
-        error: "Resend " + res.status + ": " + detail.slice(0, 160),
-        detail: detail.slice(0, 500),
-      },
-      502
-    );
+    return json({ error: "Resend " + r.status + ": " + d.slice(0, 160) }, 502);
   }
 
   return json({ ok: true });
@@ -269,17 +276,17 @@ async function handleQuote(request, env) {
 /* ------------------------------- page ----------------------------- */
 
 function renderPage() {
-  const cfg = WORKER_CONFIG;
-  const telHref = "tel:" + String(cfg.phoneDisplay).replace(/[^\d+]/g, "");
-  const waHref = "https://wa.me/" + cfg.whatsappDigits;
+  const c = WORKER_CONFIG;
+  const tel = "tel:" + String(c.phoneDisplay).replace(/[^0-9+]/g, "");
+  const wa = "https://wa.me/" + c.whatsappDigits;
 
-  const structuredData = {
+  const ld = {
     "@context": "https://schema.org",
     "@type": "MovingCompany",
     name: "Midline Courier",
     url: SITE_URL + "/",
-    telephone: "+" + cfg.whatsappDigits,
-    email: cfg.email,
+    telephone: "+" + c.whatsappDigits,
+    email: c.email,
     description:
       "Pre-booked LWB high-top courier and man and van service based in Wolverhampton, covering the West Midlands and UK-wide runs.",
     areaServed: [
@@ -293,14 +300,6 @@ function renderPage() {
       addressRegion: "West Midlands",
       addressCountry: "GB",
     },
-    openingHoursSpecification: {
-      "@type": "OpeningHoursSpecification",
-      dayOfWeek: [
-        "Monday", "Tuesday", "Wednesday", "Thursday", "Friday", "Saturday", "Sunday",
-      ],
-      opens: "07:00",
-      closes: "20:00",
-    },
   };
 
   return `<!DOCTYPE html>
@@ -308,447 +307,546 @@ function renderPage() {
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
-<title>LWB High-Top Courier &amp; Man &amp; Van Wolverhampton | Midline Courier</title>
-<meta name="description" content="Pre-booked long-wheelbase high-top courier and man &amp; van in Wolverhampton. West Midlands same-day and UK-wide runs. Hire-and-reward and goods-in-transit insurance held. Book 48 hours ahead.">
-<meta name="theme-color" content="#0b1b2b">
+<title>LWB Courier &amp; Man &amp; Van Wolverhampton | Instant Price | Midline Courier</title>
+<meta name="description" content="Pre-booked LWB high-top courier and man &amp; van in Wolverhampton. Instant online price with live route map. West Midlands and UK-wide. Hire-and-reward and goods-in-transit insured.">
+<meta name="theme-color" content="#0a1622">
 <link rel="canonical" href="${SITE_URL}/">
-<link rel="icon" href="data:image/svg+xml,%3Csvg%20xmlns='http://www.w3.org/2000/svg'%20viewBox='0%200%2064%2064'%3E%3Crect%20width='64'%20height='64'%20rx='12'%20fill='%230b1b2b'/%3E%3Cpath%20d='M14%2046V18h7l11%2015%2011-15h7v28h-7V30l-11%2015-11-15v16z'%20fill='%23f5a623'/%3E%3C/svg%3E">
+<link rel="icon" href="data:image/svg+xml,%3Csvg%20xmlns='http://www.w3.org/2000/svg'%20viewBox='0%200%2064%2064'%3E%3Crect%20width='64'%20height='64'%20rx='12'%20fill='%230a1622'/%3E%3Cpath%20d='M14%2046V18h7l11%2015%2011-15h7v28h-7V30l-11%2015-11-15v16z'%20fill='%23f5a623'/%3E%3C/svg%3E">
 <meta property="og:type" content="website">
 <meta property="og:site_name" content="Midline Courier">
-<meta property="og:title" content="LWB High-Top Courier &amp; Man &amp; Van in Wolverhampton">
-<meta property="og:description" content="Pre-booked LWB high-top courier and man &amp; van. West Midlands and UK-wide runs. Hire-and-reward and goods-in-transit insurance held.">
+<meta property="og:title" content="LWB Courier &amp; Man &amp; Van Wolverhampton — Instant Price">
+<meta property="og:description" content="Instant online price with a live route map. West Midlands and UK-wide runs.">
 <meta property="og:url" content="${SITE_URL}/">
 <meta property="og:locale" content="en_GB">
 <meta name="twitter:card" content="summary_large_image">
-<meta name="twitter:title" content="LWB High-Top Courier &amp; Man &amp; Van in Wolverhampton">
-<meta name="twitter:description" content="Pre-booked LWB high-top courier and man &amp; van. West Midlands and UK-wide runs.">
 <meta name="robots" content="index, follow">
-<script type="application/ld+json">${JSON.stringify(structuredData)}</script>
+<link rel="stylesheet" href="https://unpkg.com/leaflet@1.9.4/dist/leaflet.css">
+<script type="application/ld+json">${JSON.stringify(ld)}</script>
 <style>
-  :root{
-    --ink:#0b1b2b;--ink-soft:#1d3348;--paper:#fff;--wash:#f4f6f9;--line:#dde4ec;
-    --accent:#f5a623;--accent-dark:#c9820c;--good:#1f7a4d;--bad:#b3261e;--radius:14px;
-  }
-  *{box-sizing:border-box}
-  html{-webkit-text-size-adjust:100%;scroll-behavior:smooth}
-  body{margin:0;font-family:-apple-system,BlinkMacSystemFont,"Segoe UI",Roboto,"Helvetica Neue",Arial,sans-serif;
-    color:var(--ink);background:var(--paper);line-height:1.55;padding-bottom:92px}
-  h1,h2,h3{line-height:1.2;margin:0 0 .5rem}
-  h1{font-size:1.6rem;letter-spacing:-.02em}
-  h2{font-size:1.3rem}
-  h3{font-size:1.02rem}
-  p{margin:0 0 .85rem}
-  a{color:var(--ink-soft)}
-  .wrap{max-width:980px;margin:0 auto;padding:0 16px}
-  .site-head{background:var(--ink);color:#fff;padding:14px 0}
-  .site-head .wrap{display:flex;align-items:center;justify-content:space-between;gap:12px}
-  .brand{font-weight:800;letter-spacing:-.02em;font-size:1.05rem}
-  .brand span{color:var(--accent)}
-  .head-contact{font-size:.82rem;text-align:right;color:#c8d4e2}
-  .head-contact a{color:#fff;text-decoration:none;font-weight:700}
-  .hero{background:linear-gradient(180deg,var(--ink) 0%,var(--ink-soft) 100%);color:#fff;padding:28px 0 32px}
-  .hero h1{font-size:1.65rem}
-  .hero p{color:#cfdae6;font-size:.98rem}
-  .pill{display:inline-block;background:rgba(245,166,35,.16);color:var(--accent);
-    border:1px solid rgba(245,166,35,.45);border-radius:999px;padding:5px 12px;
-    font-size:.78rem;font-weight:700;margin-bottom:14px}
-  .hero-cta{display:flex;gap:10px;flex-wrap:wrap;margin-top:18px}
-  .trust{display:flex;gap:8px;flex-wrap:wrap;margin-top:18px;padding:0;list-style:none}
-  .trust li{font-size:.76rem;color:#cfdae6;border:1px solid rgba(255,255,255,.22);
-    border-radius:999px;padding:5px 11px}
-  .btn{display:inline-flex;align-items:center;justify-content:center;gap:8px;
-    padding:13px 18px;border-radius:999px;font-weight:700;font-size:.95rem;
-    text-decoration:none;border:1px solid transparent;cursor:pointer;font-family:inherit}
-  .btn:active{transform:translateY(1px)}
-  .btn-call{background:var(--accent);color:#20160a}
-  .btn-wa{background:#1faa54;color:#fff}
-  .btn-primary{background:var(--ink);color:#fff;width:100%}
-  .btn-primary[disabled]{opacity:.6;cursor:progress}
-  section{padding:28px 0;border-bottom:1px solid var(--line)}
-  section:last-of-type{border-bottom:0}
-  .card{background:var(--paper);border:1px solid var(--line);border-radius:var(--radius);
-    padding:16px;box-shadow:0 1px 2px rgba(11,27,43,.04)}
-  .muted{color:#5b6b7c;font-size:.88rem}
-  .field{margin-bottom:14px}
-  .field label{display:block;font-size:.82rem;font-weight:700;margin-bottom:6px}
-  input[type=text],input[type=tel],input[type=email],input[type=date],input[type=time],
-  input[type=number],textarea,select{width:100%;padding:12px;border:1px solid var(--line);
-    border-radius:10px;font-size:1rem;font-family:inherit;color:var(--ink);background:#fff}
-  input:focus,textarea:focus,select:focus{outline:2px solid var(--accent);outline-offset:1px;border-color:var(--accent)}
-  textarea{min-height:88px;resize:vertical}
-  .row{display:grid;gap:12px}
-  @media(min-width:640px){.row.two{grid-template-columns:1fr 1fr}}
-  .seg{display:grid;gap:8px;grid-template-columns:1fr}
-  @media(min-width:520px){.seg.three{grid-template-columns:repeat(3,1fr)}}
-  .seg label{display:block;margin:0}
-  .seg input{position:absolute;opacity:0;width:0;height:0}
-  .seg span{display:block;text-align:center;padding:11px 8px;border:1px solid var(--line);
-    border-radius:10px;font-size:.86rem;font-weight:600;background:#fff;cursor:pointer}
-  .seg input:checked + span{background:var(--ink);color:#fff;border-color:var(--ink)}
-  .seg input:focus-visible + span{outline:2px solid var(--accent);outline-offset:2px}
-  .check{display:flex;gap:10px;align-items:flex-start;font-size:.9rem}
-  .check input{width:20px;height:20px;margin-top:2px;flex:0 0 auto;accent-color:var(--ink)}
-  .estimate{background:var(--wash);border:1px solid var(--line);border-radius:var(--radius);
-    padding:14px;margin-top:6px}
-  .estimate-total{display:flex;align-items:baseline;justify-content:space-between;gap:10px;margin-bottom:10px}
-  .estimate-total strong{font-size:1.5rem;letter-spacing:-.02em}
-  .lines{list-style:none;margin:0;padding:0;font-size:.88rem}
-  .lines li{display:flex;justify-content:space-between;gap:12px;padding:5px 0;border-top:1px dashed var(--line)}
-  .lines li:first-child{border-top:0}
-  .lines li span:last-child{font-variant-numeric:tabular-nums;font-weight:600;white-space:nowrap}
-  .notice{background:#fff8e9;border:1px solid #f0d9a8;border-radius:10px;padding:12px;
-    font-size:.85rem;color:#5a4415}
-  .notice strong{color:#3d2d09}
-  .status{font-size:.9rem;margin-top:10px;min-height:1.2em}
-  .status.ok{color:var(--good);font-weight:600}
-  .status.err{color:var(--bad);font-weight:600}
-  #jsError{display:none;background:#fdecea;border:1px solid #f5c6c2;color:#7a1c16;
-    border-radius:10px;padding:12px;font-size:.88rem;margin:12px 0}
-  ul.plain{margin:0 0 .85rem;padding-left:1.15rem;font-size:.93rem}
-  ul.plain li{margin-bottom:.4rem}
-  .grid{display:grid;gap:12px}
-  @media(min-width:640px){.grid.three{grid-template-columns:repeat(3,1fr)}}
-  .tile{border:1px solid var(--line);border-radius:var(--radius);padding:14px;background:#fff}
-  .tile h3{margin-bottom:.35rem}
-  .tile p{font-size:.88rem;color:#5b6b7c;margin:0}
-  .capacity{border:1px solid var(--line);border-radius:var(--radius);overflow:hidden}
-  .capacity table{width:100%;border-collapse:collapse;font-size:.9rem}
-  .capacity th,.capacity td{text-align:left;padding:10px 12px;border-bottom:1px solid var(--line)}
-  .capacity th{background:var(--wash);font-size:.78rem;text-transform:uppercase;
-    letter-spacing:.04em;color:#5b6b7c}
-  .capacity tr:last-child td{border-bottom:0}
-  details{border:1px solid var(--line);border-radius:10px;padding:12px;background:#fff;margin-bottom:10px}
-  details summary{cursor:pointer;font-weight:700;font-size:.92rem}
-  details[open] summary{margin-bottom:10px}
-  details p,details ul{font-size:.86rem}
-  footer{background:var(--ink);color:#a9bccd;padding:26px 0 34px;font-size:.85rem}
-  footer a{color:#fff}
-  footer .brand{color:#fff;margin-bottom:8px}
-  .sticky-bar{position:fixed;left:0;right:0;bottom:0;z-index:50;display:grid;
-    grid-template-columns:1fr 1fr;gap:10px;padding:10px 12px calc(10px + env(safe-area-inset-bottom));
-    background:rgba(11,27,43,.97);border-top:1px solid rgba(255,255,255,.12)}
-  .sticky-bar .btn{width:100%;padding:14px 10px}
-  @media(min-width:820px){.sticky-bar{display:none}body{padding-bottom:0}.hero h1{font-size:2.2rem}}
+:root{
+  --ink:#0a1622;--ink2:#12283d;--ink3:#1b3a55;
+  --paper:#fff;--wash:#f5f7fa;--line:#e2e8f0;
+  --amber:#f5a623;--amber2:#ffc457;
+  --green:#1faa54;--good:#0f5132;--bad:#b3261e;
+  --r:16px;--shadow:0 2px 8px rgba(10,22,34,.06),0 12px 32px rgba(10,22,34,.06);
+}
+*{box-sizing:border-box}
+html{-webkit-text-size-adjust:100%;scroll-behavior:smooth}
+body{margin:0;font-family:-apple-system,BlinkMacSystemFont,"Segoe UI",Roboto,Arial,sans-serif;
+  color:var(--ink);line-height:1.6;background:var(--paper);padding-bottom:88px}
+h1,h2,h3{line-height:1.15;margin:0 0 .5rem;letter-spacing:-.02em}
+h1{font-size:1.75rem}h2{font-size:1.45rem}h3{font-size:1.05rem}
+p{margin:0 0 .9rem}a{color:var(--ink3)}
+.wrap{max-width:1040px;margin:0 auto;padding:0 18px}
+.eyebrow{font-size:.74rem;font-weight:800;letter-spacing:.12em;text-transform:uppercase;color:var(--amber)}
+
+/* header */
+.head{position:sticky;top:0;z-index:60;background:rgba(10,22,34,.96);backdrop-filter:blur(10px);
+  border-bottom:1px solid rgba(255,255,255,.08)}
+.head .wrap{display:flex;align-items:center;justify-content:space-between;gap:12px;padding-top:12px;padding-bottom:12px}
+.brand{font-weight:900;font-size:1.08rem;color:#fff;letter-spacing:-.03em}
+.brand span{color:var(--amber)}
+.head a.tel{color:#fff;text-decoration:none;font-weight:800;font-size:.92rem;
+  border:1px solid rgba(255,255,255,.25);border-radius:999px;padding:8px 14px;white-space:nowrap}
+.head a.tel:hover{background:rgba(255,255,255,.1)}
+
+/* hero */
+.hero{background:radial-gradient(1200px 500px at 80% -10%,rgba(245,166,35,.18),transparent 60%),
+  linear-gradient(180deg,var(--ink),var(--ink2));color:#fff;padding:34px 0 40px}
+.hero h1{font-size:1.85rem;max-width:20ch}
+.hero .lede{color:#c3d2e0;font-size:1rem;max-width:52ch}
+.hero .cta{display:flex;gap:10px;flex-wrap:wrap;margin-top:20px}
+.btn{display:inline-flex;align-items:center;justify-content:center;gap:8px;padding:14px 22px;
+  border-radius:999px;font-weight:800;font-size:.95rem;text-decoration:none;border:1px solid transparent;
+  cursor:pointer;font-family:inherit;transition:transform .06s,filter .15s}
+.btn:active{transform:translateY(1px)}
+.btn-amber{background:linear-gradient(180deg,var(--amber2),var(--amber));color:#241703}
+.btn-wa{background:var(--green);color:#fff}
+.btn-dark{background:var(--ink);color:#fff;width:100%}
+.btn-dark[disabled]{opacity:.55;cursor:progress}
+.btn-outline{background:transparent;color:#fff;border-color:rgba(255,255,255,.35)}
+.trust{display:grid;grid-template-columns:1fr 1fr;gap:8px;margin:22px 0 0;padding:0;list-style:none}
+@media(min-width:720px){.trust{grid-template-columns:repeat(4,1fr)}}
+.trust li{font-size:.78rem;color:#c3d2e0;border:1px solid rgba(255,255,255,.16);
+  border-radius:10px;padding:9px 11px;background:rgba(255,255,255,.04)}
+
+/* sections */
+section{padding:34px 0;border-bottom:1px solid var(--line)}
+section:last-of-type{border-bottom:0}
+.sec-head{max-width:60ch;margin-bottom:20px}
+.card{background:#fff;border:1px solid var(--line);border-radius:var(--r);padding:18px;box-shadow:var(--shadow)}
+.muted{color:#5d6f80;font-size:.88rem}
+
+/* forms */
+.field{margin-bottom:15px;position:relative}
+.field label{display:block;font-size:.8rem;font-weight:800;margin-bottom:6px;letter-spacing:.01em}
+.field .req{color:var(--bad)}
+input[type=text],input[type=tel],input[type=email],input[type=date],input[type=time],
+input[type=number],textarea,select{width:100%;padding:13px;border:1px solid var(--line);
+  border-radius:11px;font-size:1rem;font-family:inherit;color:var(--ink);background:#fff}
+input:focus,textarea:focus,select:focus{outline:2px solid var(--amber);outline-offset:1px;border-color:var(--amber)}
+input.bad{border-color:var(--bad);background:#fff7f6}
+textarea{min-height:86px;resize:vertical}
+.row{display:grid;gap:13px}
+@media(min-width:660px){.row.two{grid-template-columns:1fr 1fr}}
+.hint{font-size:.76rem;color:#7b8b9a;margin-top:5px}
+
+/* postcode autocomplete */
+.suggest{position:absolute;left:0;right:0;top:100%;z-index:40;background:#fff;border:1px solid var(--line);
+  border-radius:11px;box-shadow:var(--shadow);margin-top:4px;overflow:hidden;display:none}
+.suggest button{display:block;width:100%;text-align:left;padding:11px 13px;border:0;background:#fff;
+  font:inherit;font-size:.92rem;cursor:pointer;border-bottom:1px solid var(--wash)}
+.suggest button:last-child{border-bottom:0}
+.suggest button:hover{background:var(--wash)}
+
+/* segmented */
+.seg{display:grid;gap:8px}
+@media(min-width:540px){.seg.three{grid-template-columns:repeat(3,1fr)}}
+.seg label{margin:0}
+.seg input{position:absolute;opacity:0;width:0;height:0}
+.seg span{display:block;text-align:center;padding:12px 8px;border:1px solid var(--line);border-radius:11px;
+  font-size:.85rem;font-weight:700;background:#fff;cursor:pointer;transition:all .12s}
+.seg input:checked+span{background:var(--ink);color:#fff;border-color:var(--ink)}
+.check{display:flex;gap:10px;align-items:flex-start;font-size:.9rem}
+.check input{width:20px;height:20px;margin-top:2px;flex:0 0 auto;accent-color:var(--ink)}
+
+/* estimate */
+.est{background:linear-gradient(180deg,#fff,var(--wash));border:1px solid var(--line);
+  border-radius:var(--r);padding:16px;margin-top:8px}
+.est-top{display:flex;align-items:baseline;justify-content:space-between;gap:10px;flex-wrap:wrap}
+.est-top strong{font-size:1.75rem;letter-spacing:-.03em}
+.lines{list-style:none;margin:12px 0 0;padding:0;font-size:.88rem}
+.lines li{display:flex;justify-content:space-between;gap:12px;padding:6px 0;border-top:1px dashed var(--line)}
+.lines li:first-child{border-top:0}
+.lines li span:last-child{font-weight:700;white-space:nowrap;font-variant-numeric:tabular-nums}
+
+/* map */
+.mapwrap{margin-top:16px;display:none}
+.mapwrap.on{display:block}
+#map{height:340px;border-radius:var(--r);border:1px solid var(--line);z-index:1}
+@media(min-width:720px){#map{height:420px}}
+.mapbar{display:flex;gap:10px;flex-wrap:wrap;margin-top:10px}
+.chip{background:var(--ink);color:#fff;border-radius:999px;padding:8px 14px;font-size:.82rem;font-weight:700}
+.chip.amber{background:var(--amber);color:#241703}
+
+/* notices + status */
+.notice{background:#fff8e9;border:1px solid #f0d9a8;border-radius:12px;padding:13px;font-size:.85rem;color:#5a4415}
+.status{font-size:.9rem;margin-top:12px;min-height:1.2em}
+.status.ok{display:block;color:var(--good);background:#d1e7dd;border:1px solid #a3cfbb;
+  border-radius:11px;padding:11px 13px;font-weight:700}
+.status.err{color:var(--bad);font-weight:700}
+#jsError{display:none;background:#fdecea;border:1px solid #f5c6c2;color:#7a1c16;
+  border-radius:11px;padding:12px;font-size:.88rem;margin:14px 0}
+
+/* tiles / lists */
+.grid{display:grid;gap:14px}
+@media(min-width:660px){.grid.three{grid-template-columns:repeat(3,1fr)}.grid.two{grid-template-columns:1fr 1fr}}
+.tile{border:1px solid var(--line);border-radius:var(--r);padding:18px;background:#fff;box-shadow:var(--shadow)}
+.tile h3{margin-bottom:.4rem}
+.tile p{font-size:.89rem;color:#5d6f80;margin:0}
+.tile .ico{font-size:1.4rem;margin-bottom:8px;display:block}
+ul.plain{margin:0 0 .9rem;padding-left:1.15rem;font-size:.93rem}
+ul.plain li{margin-bottom:.45rem}
+
+/* dark band */
+.band{background:linear-gradient(180deg,var(--ink2),var(--ink));color:#fff}
+.band h2,.band h3{color:#fff}
+.band p,.band li{color:#c3d2e0}
+.band .tile{background:rgba(255,255,255,.05);border-color:rgba(255,255,255,.12);box-shadow:none}
+.band .tile p{color:#c3d2e0}
+
+/* capacity */
+.cap{border:1px solid var(--line);border-radius:var(--r);overflow:hidden}
+.cap table{width:100%;border-collapse:collapse;font-size:.9rem}
+.cap th,.cap td{text-align:left;padding:11px 13px;border-bottom:1px solid var(--line)}
+.cap th{background:var(--wash);font-size:.75rem;text-transform:uppercase;letter-spacing:.05em;color:#5d6f80}
+.cap tr:last-child td{border-bottom:0}
+
+details{border:1px solid var(--line);border-radius:12px;padding:14px;background:#fff;margin-bottom:10px}
+details summary{cursor:pointer;font-weight:800;font-size:.93rem}
+details[open] summary{margin-bottom:10px}
+details p,details ul{font-size:.87rem}
+
+footer{background:var(--ink);color:#93a8bb;padding:30px 0 38px;font-size:.85rem}
+footer a{color:#fff}
+footer .brand{color:#fff;margin-bottom:10px}
+
+.sticky{position:fixed;left:0;right:0;bottom:0;z-index:70;display:grid;grid-template-columns:1fr 1fr;gap:10px;
+  padding:10px 12px calc(10px + env(safe-area-inset-bottom));background:rgba(10,22,34,.97);
+  border-top:1px solid rgba(255,255,255,.12)}
+.sticky .btn{width:100%;padding:14px 10px}
+@media(min-width:860px){.sticky{display:none}body{padding-bottom:0}.hero h1{font-size:2.4rem}}
 </style>
 </head>
 <body>
+<script>window.onerror=function(m,u,l){var b=document.getElementById("jsError");if(b){b.style.display="block";b.textContent="Page error: "+m+" (line "+l+"). Please call or WhatsApp ${c.phoneDisplay} for a price.";}return false;};</script>
 
-<header class="site-head">
-  <div class="wrap">
-    <div class="brand">Midline<span>Courier</span></div>
-    <div class="head-contact">Wolverhampton &middot; West Midlands<br><a href="${telHref}">${cfg.phoneDisplay}</a></div>
-  </div>
-</header>
+<header class="head"><div class="wrap">
+  <div class="brand">Midline<span>Courier</span></div>
+  <a class="tel" href="${tel}">${c.phoneDisplay}</a>
+</div></header>
 
-<div class="hero">
-  <div class="wrap">
-    <div class="pill">Pre-booked &middot; ${cfg.defaultLeadHours} hours' notice</div>
-    <h1>Pre-booked LWB High-Top Courier &amp; Man &amp; Van in Wolverhampton</h1>
-    <p>Long-wheelbase, high-top van work across the West Midlands and UK-wide runs. Give us ${cfg.defaultLeadHours} hours' notice and we plan the load, the route and the crew around your job.</p>
-    <div class="hero-cta">
-      <a class="btn btn-call" href="${telHref}">Call ${cfg.phoneDisplay}</a>
-      <a class="btn btn-wa" href="${waHref}" rel="noopener">WhatsApp us</a>
-    </div>
-    <ul class="trust">
-      <li>Hire &amp; reward licence</li>
-      <li>Goods-in-transit insured</li>
-      <li>West Midlands &amp; UK-wide</li>
-      <li>Fixed price before we load</li>
-    </ul>
+<div class="hero"><div class="wrap">
+  <div class="eyebrow">Wolverhampton &middot; West Midlands &middot; UK-wide</div>
+  <h1>Pre-booked LWB High-Top Courier &amp; Man &amp; Van in Wolverhampton</h1>
+  <p class="lede">Instant online price with a live route map. Long-wheelbase, high-top van work for businesses and households — planned ${c.defaultLeadHours} hours ahead so the price is fixed before we load.</p>
+  <div class="cta">
+    <a class="btn btn-amber" href="#quote">Get my price</a>
+    <a class="btn btn-wa" href="${wa}" rel="noopener">WhatsApp us</a>
   </div>
-</div>
+  <ul class="trust">
+    <li>Hire &amp; reward licence</li>
+    <li>Goods-in-transit insured</li>
+    <li>Fixed price before loading</li>
+    <li>Proof of delivery as standard</li>
+  </ul>
+</div></div>
 
 <div class="wrap"><div id="jsError" role="alert"></div></div>
 
-<section id="calculator">
-  <div class="wrap">
-    <h2>Get your price</h2>
-    <p class="muted">Enter your postcodes and the price updates instantly. No account, no waiting for a callback.</p>
+<section id="quote"><div class="wrap">
+  <div class="sec-head">
+    <div class="eyebrow">Step 1</div>
+    <h2>Build your price</h2>
+    <p class="muted">Pick your addresses and the price updates instantly — no account, no waiting for a callback.</p>
+  </div>
 
-    <div class="card">
-      <div class="row two">
-        <div class="field">
-          <label for="calcFrom">Collection postcode</label>
-          <input id="calcFrom" type="text" value="WV1 1AA" autocomplete="postal-code">
-        </div>
-        <div class="field">
-          <label for="calcTo">Delivery postcode</label>
-          <input id="calcTo" type="text" value="B1 1BB" autocomplete="postal-code">
-        </div>
-      </div>
-
+  <div class="card">
+    <div class="row two">
       <div class="field">
-        <label>Job type</label>
-        <div class="seg three" role="radiogroup" aria-label="Job type">
-          <label><input type="radio" name="calcJobType" value="B2B Freight" checked><span>B2B Freight</span></label>
-          <label><input type="radio" name="calcJobType" value="Man &amp; Van"><span>Man &amp; Van</span></label>
-          <label><input type="radio" name="calcJobType" value="Long-Distance"><span>Long-Distance</span></label>
-        </div>
+        <label for="calcFrom">Collection postcode <span class="req">*</span></label>
+        <input id="calcFrom" type="text" value="WV1 1AA" autocomplete="off" placeholder="e.g. WV1 1AA">
+        <div class="suggest" id="fromSuggest"></div>
+        <div class="hint" id="fromTown">Start typing for suggestions</div>
       </div>
-
       <div class="field">
-        <label>Loading help</label>
-        <div class="seg three" role="radiogroup" aria-label="Loading help">
-          <label><input type="radio" name="calcLoading" value="kerbside" checked><span>Kerbside</span></label>
-          <label><input type="radio" name="calcLoading" value="driverHelps"><span>Driver helps +£${cfg.loadingAddOns.driverHelps}</span></label>
-          <label><input type="radio" name="calcLoading" value="twoPersonCrew"><span>2-person crew +£${cfg.loadingAddOns.twoPersonCrew}</span></label>
-        </div>
+        <label for="calcTo">Delivery postcode <span class="req">*</span></label>
+        <input id="calcTo" type="text" value="B1 1BB" autocomplete="off" placeholder="e.g. B1 1BB">
+        <div class="suggest" id="toSuggest"></div>
+        <div class="hint" id="toTown">Start typing for suggestions</div>
       </div>
-
-      <div class="row two">
-        <div class="field">
-          <label for="calcDrops">Extra drops (£${cfg.extraDropFee} each)</label>
-          <input id="calcDrops" type="number" min="0" max="10" step="1" value="0" inputmode="numeric">
-        </div>
-        <div class="field">
-          <label>Central London</label>
-          <label class="check" for="calcCongestion">
-            <input id="calcCongestion" type="checkbox">
-            <span>Congestion Charge applies (+£${cfg.londonCongestionCharge})</span>
-          </label>
-        </div>
-      </div>
-
-      <div class="row two">
-        <div class="field">
-          <label for="calcDate">Preferred date</label>
-          <input id="calcDate" type="date">
-        </div>
-        <div class="field">
-          <label for="calcTime">Preferred time</label>
-          <input id="calcTime" type="time" value="09:00">
-        </div>
-      </div>
-
-      <button class="btn btn-primary" id="calcBtn" type="button">Recalculate exact route</button>
-      <div class="status" id="calcStatus" role="status" aria-live="polite"></div>
-
-      <div class="estimate" aria-live="polite">
-        <div class="estimate-total">
-          <span class="muted" id="calcDistance">~16.5 road miles</span>
-          <strong id="calcTotal">£65 &ndash; £75</strong>
-        </div>
-        <ul class="lines" id="calcLines"></ul>
-      </div>
-
-      <p class="muted" style="margin-top:12px">
-        Collection positioning is charged at £${cfg.deadheadRatePerMile.toFixed(2)}/mile only on miles beyond
-        ${cfg.freeCollectionRadiusMiles} from ${cfg.basePostcode}. Tolls, parking and waiting time after
-        ${cfg.freeWaitingMinutes} free minutes (£${cfg.waitingRatePerHour}/hour) are billed separately.
-        Ferry crossings, Northern Ireland and the Scottish islands are priced manually on request.
-      </p>
     </div>
-  </div>
-</section>
 
-<section id="services">
-  <div class="wrap">
-    <h2>What we move</h2>
-    <div class="grid three">
-      <div class="tile"><h3>B2B freight</h3><p>Pallets, stock transfers and machinery parts between Midlands units, with proof of delivery.</p></div>
-      <div class="tile"><h3>Man &amp; van</h3><p>Flat-pack furniture, appliances and house moves with a driver who helps, not just drives.</p></div>
-      <div class="tile"><h3>Long-distance</h3><p>Planned UK-wide runs. One van, one driver, one price — no relay handovers.</p></div>
-    </div>
-  </div>
-</section>
-
-<section id="book">
-  <div class="wrap">
-    <h2>Request your quote</h2>
-    <p class="muted">Send the details and we confirm the price and the slot. Pre-booking is ${cfg.defaultLeadHours} hours minimum.</p>
-
-    <form class="card" id="quoteForm" novalidate>
-      <div class="row two">
-        <div class="field">
-          <label for="name">Name</label>
-          <input id="name" name="name" type="text" autocomplete="name" required>
-        </div>
-        <div class="field">
-          <label for="phone">Phone</label>
-          <input id="phone" name="phone" type="tel" autocomplete="tel" required>
-        </div>
-      </div>
-
+    <div class="row two">
       <div class="field">
-        <label for="email">Email (optional)</label>
-        <input id="email" name="email" type="email" autocomplete="email">
+        <label for="calcFromLine">Collection address</label>
+        <input id="calcFromLine" type="text" autocomplete="off" placeholder="Building number and street">
       </div>
-
-      <div class="row two">
-        <div class="field">
-          <label for="collection">Collection postcode</label>
-          <input id="collection" name="collection" type="text" autocomplete="postal-code">
-        </div>
-        <div class="field">
-          <label for="delivery">Delivery postcode</label>
-          <input id="delivery" name="delivery" type="text" autocomplete="postal-code">
-        </div>
-      </div>
-
-      <div class="row two">
-        <div class="field">
-          <label for="preferredDate">Preferred date</label>
-          <input id="preferredDate" name="preferredDate" type="date">
-        </div>
-        <div class="field">
-          <label for="preferredTime">Preferred time</label>
-          <input id="preferredTime" name="preferredTime" type="time" value="09:00">
-        </div>
-      </div>
-
-      <div class="row two">
-        <div class="field">
-          <label for="jobType">Job type</label>
-          <select id="jobType" name="jobType">
-            <option>B2B Freight</option>
-            <option>Man &amp; Van</option>
-            <option>Long-Distance</option>
-          </select>
-        </div>
-        <div class="field">
-          <label for="loading">Loading help</label>
-          <select id="loading" name="loading">
-            <option value="kerbside">Kerbside</option>
-            <option value="driverHelps">Driver helps (+£${cfg.loadingAddOns.driverHelps})</option>
-            <option value="twoPersonCrew">2-person crew (+£${cfg.loadingAddOns.twoPersonCrew})</option>
-          </select>
-        </div>
-      </div>
-
-      <div class="row two">
-        <div class="field">
-          <label for="extraDrops">Extra drops (£${cfg.extraDropFee} each)</label>
-          <input id="extraDrops" name="extraDrops" type="number" min="0" max="10" step="1" value="0" inputmode="numeric">
-        </div>
-        <div class="field">
-          <label>Central London</label>
-          <label class="check" for="congestion">
-            <input id="congestion" name="congestion" type="checkbox" value="yes">
-            <span>Congestion Charge applies (+£${cfg.londonCongestionCharge})</span>
-          </label>
-        </div>
-      </div>
-
       <div class="field">
-        <label for="notes">Job notes</label>
-        <textarea id="notes" name="notes" placeholder="What are we moving? Dimensions, weight, access, stairs, parking restrictions, timings."></textarea>
+        <label for="calcToLine">Delivery address</label>
+        <input id="calcToLine" type="text" autocomplete="off" placeholder="Building number and street">
       </div>
-
-      <button class="btn btn-primary" id="submitBtn" type="submit">Send quote request</button>
-      <div class="status" id="formStatus" role="status" aria-live="polite"></div>
-
-      <p class="muted" style="margin-top:14px">Prefer to talk it through? Send the same details straight to us on WhatsApp.</p>
-      <a id="waQuote" class="btn btn-wa" style="width:100%" href="${waHref}" rel="noopener">Send Quote on WhatsApp</a>
-      <p class="muted" style="margin-top:10px">Bulky-item photos can be attached directly in WhatsApp — that's usually the fastest way to an accurate price.</p>
-    </form>
-  </div>
-</section>
-
-<section id="capacity">
-  <div class="wrap">
-    <h2>LWB High-Top capacity</h2>
-    <p class="muted">A long-wheelbase high-top van carries more than a standard panel van — and takes taller loads standing up.</p>
-
-    <!-- EDITABLE: LWB High-Top capacity. Change the figures in this table to match your van. -->
-    <div class="capacity">
-      <table>
-        <thead><tr><th>Dimension</th><th>Capacity</th></tr></thead>
-        <tbody>
-          <tr><td>Load length</td><td>Approx. 4.0 m</td></tr>
-          <tr><td>Load width</td><td>Approx. 1.75 m</td></tr>
-          <tr><td>Internal height</td><td>Approx. 1.9 m (stand-up)</td></tr>
-          <tr><td>Payload</td><td>Approx. 1,200&ndash;1,400 kg</td></tr>
-          <tr><td>Volume</td><td>Approx. 13&ndash;15 m&sup3;</td></tr>
-          <tr><td>Typical loads</td><td>Pallets, flat-pack furniture, appliances, shop fittings, event kit, machinery parts</td></tr>
-        </tbody>
-      </table>
     </div>
-    <p class="muted" style="margin-top:10px">Not sure it fits? Send the dimensions on WhatsApp and we'll tell you straight.</p>
-  </div>
-</section>
 
-<section id="coverage">
-  <div class="wrap">
-    <h2>Where we cover</h2>
-    <ul class="plain">
-      <li><strong>Wolverhampton</strong> — our base. Collections and deliveries across the borough.</li>
-      <li><strong>West Midlands</strong> — Birmingham, Dudley, Walsall, Sandwell, Solihull, Coventry and the surrounding towns.</li>
-      <li><strong>UK-wide runs</strong> — pre-booked long-distance work, planned around your date.</li>
-    </ul>
-    <div class="notice">
-      <strong>Priced manually on request:</strong> ferry crossings, Northern Ireland and the Scottish islands.
-      Tolls, parking and waiting time after ${cfg.freeWaitingMinutes} free minutes (£${cfg.waitingRatePerHour}/hour) are billed separately.
+    <div class="field">
+      <label>Job type</label>
+      <div class="seg three" role="radiogroup" aria-label="Job type">
+        <label><input type="radio" name="calcJobType" value="B2B Freight" checked><span>B2B Freight</span></label>
+        <label><input type="radio" name="calcJobType" value="Man &amp; Van"><span>Man &amp; Van</span></label>
+        <label><input type="radio" name="calcJobType" value="Long-Distance"><span>Long-Distance</span></label>
+      </div>
     </div>
-  </div>
-</section>
 
-<section id="payments">
-  <div class="wrap">
-    <h2>Payment &amp; insurance</h2>
-    <ul class="plain">
-      <li>Hire-and-reward licence held, with goods-in-transit insurance in place.</li>
-      <li>Domestic jobs: 25%&ndash;50% deposit to secure the booking, with the balance due on loading.</li>
-      <li>First-time B2B customers: 100% upfront.</li>
-      <li>Free cancellation and free changes with 24+ hours' notice.</li>
-    </ul>
-    <p class="muted">Questions about invoicing or account terms? Email <a href="mailto:${cfg.email}">${cfg.email}</a>.</p>
-  </div>
-</section>
+    <div class="field">
+      <label>Loading help</label>
+      <div class="seg three" role="radiogroup" aria-label="Loading help">
+        <label><input type="radio" name="calcLoading" value="kerbside" checked><span>Kerbside</span></label>
+        <label><input type="radio" name="calcLoading" value="driverHelps"><span>Driver helps +£${c.loadingAddOns.driverHelps}</span></label>
+        <label><input type="radio" name="calcLoading" value="twoPersonCrew"><span>2-person crew +£${c.loadingAddOns.twoPersonCrew}</span></label>
+      </div>
+    </div>
 
-<section id="faq">
-  <div class="wrap">
-    <h2>Common questions</h2>
-    <details><summary>How much notice do you need?</summary><p>At least ${cfg.defaultLeadHours} hours. This is a pre-booked service, not an on-demand one — that's how we keep the price fixed and the van available.</p></details>
-    <details><summary>Is the price on this page the final price?</summary><p>It's a working estimate based on road miles and the options you pick. We confirm the final figure before we load, and it doesn't change afterwards unless the job itself changes.</p></details>
-    <details><summary>What isn't included?</summary><p>Tolls, parking, waiting time beyond ${cfg.freeWaitingMinutes} free minutes (£${cfg.waitingRatePerHour}/hour), and ferry crossings. Northern Ireland and the Scottish islands are quoted manually.</p></details>
-    <details><summary>Are you insured?</summary><p>Yes — hire-and-reward licence held, with goods-in-transit insurance in place.</p></details>
-    <details><summary>Can I cancel?</summary><p>Free cancellation and free changes with 24+ hours' notice.</p></details>
-  </div>
-</section>
+    <div class="row two">
+      <div class="field">
+        <label for="calcDrops">Extra drops (£${c.extraDropFee} each)</label>
+        <input id="calcDrops" type="number" min="0" max="10" step="1" value="0" inputmode="numeric">
+      </div>
+      <div class="field">
+        <label>Central London</label>
+        <label class="check" for="calcCongestion">
+          <input id="calcCongestion" type="checkbox">
+          <span>Congestion Charge applies (+£${c.londonCongestionCharge})</span>
+        </label>
+      </div>
+    </div>
 
-<footer>
-  <div class="wrap">
-    <div class="brand">Midline<span style="color:var(--accent)">Courier</span></div>
-    <p>Pre-booked LWB high-top courier &amp; man &amp; van. Based in Wolverhampton, covering the West Midlands and UK-wide runs.</p>
-    <p>
-      <a href="${telHref}">${cfg.phoneDisplay}</a> &middot;
-      <a href="${waHref}" rel="noopener">WhatsApp</a> &middot;
-      <a href="mailto:${cfg.email}">${cfg.email}</a>
+    <div class="row two">
+      <div class="field">
+        <label for="calcDate">Preferred date</label>
+        <input id="calcDate" type="date">
+      </div>
+      <div class="field">
+        <label for="calcTime">Preferred time</label>
+        <input id="calcTime" type="time" value="09:00">
+      </div>
+    </div>
+
+    <button class="btn btn-dark" id="calcBtn" type="button">Show route &amp; exact price</button>
+    <div class="status" id="calcStatus" role="status" aria-live="polite"></div>
+
+    <div class="est" aria-live="polite">
+      <div class="est-top">
+        <span class="muted" id="calcDistance">~16.5 road miles</span>
+        <strong id="calcTotal">£65 – £75</strong>
+      </div>
+      <ul class="lines" id="calcLines"></ul>
+    </div>
+
+    <div class="mapwrap" id="mapWrap">
+      <div id="map"></div>
+      <div class="mapbar">
+        <span class="chip" id="chipMiles">—</span>
+        <span class="chip amber" id="chipTime">—</span>
+      </div>
+    </div>
+
+    <p class="muted" style="margin-top:14px">
+      Collection positioning is charged at £${c.deadheadRatePerMile.toFixed(2)}/mile only on miles beyond
+      ${c.freeCollectionRadiusMiles} from ${c.basePostcode}. Tolls, parking and waiting time after
+      ${c.freeWaitingMinutes} free minutes (£${c.waitingRatePerHour}/hour) are billed separately.
+      Ferry crossings, Northern Ireland and the Scottish islands are priced manually on request.
     </p>
-    <details>
-      <summary>Privacy Policy</summary>
-      <p>We collect only what we need to quote and run your job: your name, phone number, email address, collection and delivery postcodes, preferred date and time, and any notes you send us.</p>
-      <ul class="plain">
-        <li>Your details are used to prepare your quote, arrange the job and keep you updated. We do not sell your data.</li>
-        <li>Quote requests are emailed to us through a transactional email provider. Postcode lookups are sent to a public postcode service and route calculations to a routing service — in both cases only the postcodes, never your name or contact details.</li>
-        <li>We keep job records only as long as needed for accounting, insurance and legal obligations.</li>
-        <li>You can ask us to correct or delete your details at any time by emailing <a href="mailto:${cfg.email}">${cfg.email}</a>.</li>
-      </ul>
-    </details>
-    <p style="margin-top:16px">&copy; <span id="year">2026</span> Midline Courier. All rights reserved.</p>
   </div>
-</footer>
+</div></section>
 
-<div class="sticky-bar">
-  <a class="btn btn-call" href="${telHref}">Call</a>
-  <a class="btn btn-wa" href="${waHref}" rel="noopener">WhatsApp</a>
+<section id="book"><div class="wrap">
+  <div class="sec-head">
+    <div class="eyebrow">Step 2</div>
+    <h2>Confirm your booking</h2>
+    <p class="muted">We need a name, a phone number and both postcodes so we can confirm the price and the slot.</p>
+  </div>
+
+  <form class="card" id="quoteForm" novalidate>
+    <div class="row two">
+      <div class="field">
+        <label for="name">Name <span class="req">*</span></label>
+        <input id="name" name="name" type="text" autocomplete="name" required>
+      </div>
+      <div class="field">
+        <label for="phone">Phone <span class="req">*</span></label>
+        <input id="phone" name="phone" type="tel" autocomplete="tel" required placeholder="07…">
+      </div>
+    </div>
+
+    <div class="field">
+      <label for="email">Email</label>
+      <input id="email" name="email" type="email" autocomplete="email">
+    </div>
+
+    <div class="row two">
+      <div class="field">
+        <label for="collection">Collection postcode <span class="req">*</span></label>
+        <input id="collection" name="collection" type="text" autocomplete="off" required>
+      </div>
+      <div class="field">
+        <label for="delivery">Delivery postcode <span class="req">*</span></label>
+        <input id="delivery" name="delivery" type="text" autocomplete="off" required>
+      </div>
+    </div>
+
+    <div class="row two">
+      <div class="field">
+        <label for="collectionLine">Collection address</label>
+        <input id="collectionLine" name="collectionLine" type="text" autocomplete="off" placeholder="Building number and street">
+      </div>
+      <div class="field">
+        <label for="deliveryLine">Delivery address</label>
+        <input id="deliveryLine" name="deliveryLine" type="text" autocomplete="off" placeholder="Building number and street">
+      </div>
+    </div>
+
+    <input type="hidden" id="collectionTown" name="collectionTown">
+    <input type="hidden" id="deliveryTown" name="deliveryTown">
+
+    <div class="row two">
+      <div class="field">
+        <label for="preferredDate">Preferred date</label>
+        <input id="preferredDate" name="preferredDate" type="date">
+      </div>
+      <div class="field">
+        <label for="preferredTime">Preferred time</label>
+        <input id="preferredTime" name="preferredTime" type="time" value="09:00">
+      </div>
+    </div>
+
+    <div class="row two">
+      <div class="field">
+        <label for="jobType">Job type</label>
+        <select id="jobType" name="jobType">
+          <option>B2B Freight</option><option>Man &amp; Van</option><option>Long-Distance</option>
+        </select>
+      </div>
+      <div class="field">
+        <label for="loading">Loading help</label>
+        <select id="loading" name="loading">
+          <option value="kerbside">Kerbside</option>
+          <option value="driverHelps">Driver helps (+£${c.loadingAddOns.driverHelps})</option>
+          <option value="twoPersonCrew">2-person crew (+£${c.loadingAddOns.twoPersonCrew})</option>
+        </select>
+      </div>
+    </div>
+
+    <div class="row two">
+      <div class="field">
+        <label for="extraDrops">Extra drops (£${c.extraDropFee} each)</label>
+        <input id="extraDrops" name="extraDrops" type="number" min="0" max="10" step="1" value="0" inputmode="numeric">
+      </div>
+      <div class="field">
+        <label>Central London</label>
+        <label class="check" for="congestion">
+          <input id="congestion" name="congestion" type="checkbox" value="yes">
+          <span>Congestion Charge applies (+£${c.londonCongestionCharge})</span>
+        </label>
+      </div>
+    </div>
+
+    <div class="field">
+      <label for="notes">Job notes</label>
+      <textarea id="notes" name="notes" placeholder="What are we moving? Dimensions, weight, access, stairs, parking restrictions, timings."></textarea>
+    </div>
+
+    <button class="btn btn-dark" id="submitBtn" type="submit">Send my quote request</button>
+    <div class="status" id="formStatus" role="status" aria-live="polite"></div>
+
+    <p class="muted" style="margin-top:16px">Prefer to talk it through? Send the same details straight to us on WhatsApp.</p>
+    <a id="waQuote" class="btn btn-wa" style="width:100%" href="${wa}" rel="noopener">Send Quote on WhatsApp</a>
+    <p class="muted" style="margin-top:10px">Bulky-item photos can be attached directly in WhatsApp — usually the fastest way to an accurate price.</p>
+  </form>
+</div></section>
+
+<section id="services"><div class="wrap">
+  <div class="sec-head">
+    <div class="eyebrow">What we move</div>
+    <h2>Built for trade, trusted by households</h2>
+  </div>
+  <div class="grid three">
+    <div class="tile"><span class="ico">📦</span><h3>B2B freight</h3><p>Pallets, stock transfers and machinery parts between Midlands units. Booked slots, proof of delivery, one invoice.</p></div>
+    <div class="tile"><span class="ico">🛋️</span><h3>Man &amp; van</h3><p>Flat-pack furniture, appliances and house moves with a driver who helps, not just drives.</p></div>
+    <div class="tile"><span class="ico">🛣️</span><h3>Long-distance</h3><p>Planned UK-wide runs. One van, one driver, one price — no relay handovers and no surprise re-quotes.</p></div>
+  </div>
+</div></section>
+
+<section id="business" class="band"><div class="wrap">
+  <div class="sec-head">
+    <div class="eyebrow">For business</div>
+    <h2>An account that runs itself</h2>
+    <p>If you move stock regularly, a standing account removes the admin from every job.</p>
+  </div>
+  <div class="grid three">
+    <div class="tile"><h3>Fixed rates</h3><p>Agreed per-mile pricing held for the quarter, so you can quote your own customers with confidence.</p></div>
+    <div class="tile"><h3>Priority slots</h3><p>Account customers get first refusal on the day's runs, including early-morning drops.</p></div>
+    <div class="tile"><h3>Clean paperwork</h3><p>Signed proof of delivery on every job and a single monthly invoice with job references.</p></div>
+  </div>
+  <p style="margin-top:20px"><a class="btn btn-amber" href="mailto:${c.email}?subject=Business%20account%20enquiry">Open a business account</a></p>
+</div></section>
+
+<section id="couriers"><div class="wrap">
+  <div class="sec-head">
+    <div class="eyebrow">Drive with us</div>
+    <h2>Couriers &amp; owner-drivers welcome</h2>
+    <p class="muted">We are building a small, reliable panel of drivers across the West Midlands. If you run a clean LWB or high-top van and take the work seriously, we want to hear from you.</p>
+  </div>
+  <div class="grid two">
+    <div class="tile"><h3>What we look for</h3>
+      <ul class="plain" style="margin-bottom:0">
+        <li>LWB or high-top van, well maintained</li>
+        <li>Hire-and-reward and goods-in-transit cover</li>
+        <li>Reliable, on time, and contactable</li>
+        <li>Happy to handle loading when asked</li>
+      </ul>
+    </div>
+    <div class="tile"><h3>What you get</h3>
+      <ul class="plain" style="margin-bottom:0">
+        <li>Pre-booked work, not scramble bidding</li>
+        <li>Clear rates agreed before you set off</li>
+        <li>Prompt payment on a fixed schedule</li>
+        <li>Routes planned, so you just drive</li>
+      </ul>
+    </div>
+  </div>
+  <p style="margin-top:18px"><a class="btn btn-outline" href="mailto:${c.email}?subject=Courier%20application" style="border-color:var(--ink);color:var(--ink)">Apply to drive with us</a></p>
+</div></section>
+
+<section id="capacity"><div class="wrap">
+  <div class="sec-head"><h2>LWB High-Top capacity</h2>
+  <p class="muted">A long-wheelbase high-top van carries more than a standard panel van — and takes taller loads standing up.</p></div>
+  <!-- EDITABLE: LWB High-Top capacity. Change the figures in this table to match your van. -->
+  <div class="cap"><table>
+    <thead><tr><th>Dimension</th><th>Capacity</th></tr></thead>
+    <tbody>
+      <tr><td>Load length</td><td>Approx. 4.0 m</td></tr>
+      <tr><td>Load width</td><td>Approx. 1.75 m</td></tr>
+      <tr><td>Internal height</td><td>Approx. 1.9 m (stand-up)</td></tr>
+      <tr><td>Payload</td><td>Approx. 1,200–1,400 kg</td></tr>
+      <tr><td>Volume</td><td>Approx. 13–15 m³</td></tr>
+      <tr><td>Typical loads</td><td>Pallets, flat-pack furniture, appliances, shop fittings, event kit, machinery parts</td></tr>
+    </tbody>
+  </table></div>
+  <p class="muted" style="margin-top:10px">Not sure it fits? Send the dimensions on WhatsApp and we'll tell you straight.</p>
+</div></section>
+
+<section id="coverage"><div class="wrap">
+  <div class="sec-head"><h2>Where we cover</h2></div>
+  <ul class="plain">
+    <li><strong>Wolverhampton</strong> — our base. Collections and deliveries across the borough.</li>
+    <li><strong>West Midlands</strong> — Birmingham, Dudley, Walsall, Sandwell, Solihull, Coventry and the surrounding towns.</li>
+    <li><strong>UK-wide runs</strong> — pre-booked long-distance work, planned around your date.</li>
+  </ul>
+  <div class="notice"><strong>Priced manually on request:</strong> ferry crossings, Northern Ireland and the Scottish islands. Tolls, parking and waiting time after ${c.freeWaitingMinutes} free minutes (£${c.waitingRatePerHour}/hour) are billed separately.</div>
+</div></section>
+
+<section id="payments"><div class="wrap">
+  <div class="sec-head"><h2>Payment &amp; insurance</h2></div>
+  <ul class="plain">
+    <li>Hire-and-reward licence held, with goods-in-transit insurance in place.</li>
+    <li>Domestic jobs: 25%–50% deposit to secure the booking, with the balance due on loading.</li>
+    <li>First-time B2B customers: 100% upfront.</li>
+    <li>Free cancellation and free changes with 24+ hours' notice.</li>
+  </ul>
+  <p class="muted">Questions about invoicing or account terms? Email <a href="mailto:${c.email}">${c.email}</a>.</p>
+</div></section>
+
+<section id="faq"><div class="wrap">
+  <div class="sec-head"><h2>Common questions</h2></div>
+  <details><summary>How much notice do you need?</summary><p>At least ${c.defaultLeadHours} hours. This is a pre-booked service, not an on-demand one — that's how we keep the price fixed and the van available.</p></details>
+  <details><summary>Is the price on this page the final price?</summary><p>It's a working estimate based on road miles and the options you pick. We confirm the final figure before we load, and it doesn't change afterwards unless the job itself changes.</p></details>
+  <details><summary>What isn't included?</summary><p>Tolls, parking, waiting time beyond ${c.freeWaitingMinutes} free minutes (£${c.waitingRatePerHour}/hour), and ferry crossings. Northern Ireland and the Scottish islands are quoted manually.</p></details>
+  <details><summary>Are you insured?</summary><p>Yes — hire-and-reward licence held, with goods-in-transit insurance in place.</p></details>
+  <details><summary>Can I cancel?</summary><p>Free cancellation and free changes with 24+ hours' notice.</p></details>
+</div></section>
+
+<footer><div class="wrap">
+  <div class="brand">Midline<span style="color:var(--amber)">Courier</span></div>
+  <p>Pre-booked LWB high-top courier &amp; man &amp; van. Based in Wolverhampton, covering the West Midlands and UK-wide runs.</p>
+  <p><a href="${tel}">${c.phoneDisplay}</a> &middot; <a href="${wa}" rel="noopener">WhatsApp</a> &middot; <a href="mailto:${c.email}">${c.email}</a></p>
+  <details><summary>Privacy Policy</summary>
+    <p>We collect only what we need to quote and run your job: your name, phone number, email address, collection and delivery addresses and postcodes, preferred date and time, and any notes you send us.</p>
+    <ul class="plain">
+      <li>Your details are used to prepare your quote, arrange the job and keep you updated. We do not sell your data.</li>
+      <li>Quote requests are emailed to us through a transactional email provider. Postcode lookups are sent to a public postcode service and route calculations to a routing service — in both cases only the postcodes, never your name or contact details.</li>
+      <li>We keep job records only as long as needed for accounting, insurance and legal obligations.</li>
+      <li>You can ask us to correct or delete your details at any time by emailing <a href="mailto:${c.email}">${c.email}</a>.</li>
+    </ul>
+  </details>
+  <p style="margin-top:16px">&copy; <span id="year">2026</span> Midline Courier. All rights reserved.</p>
+</div></footer>
+
+<div class="sticky">
+  <a class="btn btn-amber" href="${tel}">Call</a>
+  <a class="btn btn-wa" href="${wa}" rel="noopener">WhatsApp</a>
 </div>
 
-<script>
-var WORKER_CONFIG = ${JSON.stringify(cfg)};
-</script>
+<script>var WORKER_CONFIG = ${JSON.stringify(c)};</script>
+<script src="https://unpkg.com/leaflet@1.9.4/dist/leaflet.js"></script>
 <script>
 (function () {
   "use strict";
-
   var cfg = window.WORKER_CONFIG || {};
-  var state = { miles: 16.5, minutes: 0, collectionMiles: 0, collectionFee: 0 };
+  var state = { miles: 16.5, minutes: 0, collectionMiles: 0, collectionFee: 0, towns: { from: "", to: "" } };
+  var map = null, routeLine = null, pinA = null, pinB = null;
 
   function $(id) { return document.getElementById(id); }
-  function money(n) {
-    var v = Math.round(n * 100) / 100;
-    return "\u00a3" + (v % 1 === 0 ? String(v) : v.toFixed(2));
-  }
+  function money(n) { var v = Math.round(n * 100) / 100; return "£" + (v % 1 === 0 ? String(v) : v.toFixed(2)); }
   function pad(n) { return (n < 10 ? "0" : "") + n; }
   function leadDate() {
     var d = new Date(Date.now() + (cfg.defaultLeadHours || 48) * 3600000);
@@ -759,38 +857,77 @@ var WORKER_CONFIG = ${JSON.stringify(cfg)};
     for (var i = 0; i < ns.length; i++) { if (ns[i].checked) { return ns[i].value; } }
     return "";
   }
-  function showError(msg) {
-    var box = $("jsError");
-    if (!box) { return; }
-    box.style.display = "block";
-    box.textContent = msg;
-  }
-  function setStatus(node, msg, kind) {
-    if (!node) { return; }
-    node.textContent = msg || "";
-    node.className = "status" + (kind ? " " + kind : "");
+  function setStatus(node, msg, kind) { if (!node) { return; } node.textContent = msg || ""; node.className = "status" + (kind ? " " + kind : ""); }
+  function showError(msg) { var b = $("jsError"); if (b) { b.style.display = "block"; b.textContent = msg; } }
+
+  /* ---------- postcode autocomplete ---------- */
+  function attachPostcode(inputId, suggestId, townId, key) {
+    var input = $(inputId), list = $(suggestId), town = $(townId), timer = null;
+
+    function close() { list.style.display = "none"; list.innerHTML = ""; }
+
+    function pick(pc) {
+      input.value = pc;
+      close();
+      input.classList.remove("bad");
+      fetch("https://api.postcodes.io/postcodes/" + encodeURIComponent(pc))
+        .then(function (r) { return r.json(); })
+        .then(function (d) {
+          var x = d && d.result;
+          if (!x) { return; }
+          var label = [x.admin_district, x.region].filter(Boolean).join(", ");
+          state.towns[key] = label;
+          town.textContent = label || "Postcode found";
+          syncForm();
+        })
+        .catch(function () { town.textContent = "Postcode found"; });
+    }
+
+    input.addEventListener("input", function () {
+      var q = input.value.split(" ").join("").toUpperCase();
+      clearTimeout(timer);
+      if (q.length < 2) { close(); return; }
+      timer = setTimeout(function () {
+        fetch("https://api.postcodes.io/postcodes/" + encodeURIComponent(q) + "/autocomplete")
+          .then(function (r) { return r.json(); })
+          .then(function (d) {
+            var items = (d && d.result) || [];
+            list.innerHTML = "";
+            if (!items.length) { close(); return; }
+            items.slice(0, 6).forEach(function (pc) {
+              var b = document.createElement("button");
+              b.type = "button";
+              b.textContent = pc;
+              b.addEventListener("click", function () { pick(pc); });
+              list.appendChild(b);
+            });
+            list.style.display = "block";
+          })
+          .catch(function () { close(); });
+      }, 220);
+    });
+
+    input.addEventListener("blur", function () { setTimeout(close, 180); });
+    input.addEventListener("change", function () {
+      var q = input.value.split(" ").join("").toUpperCase();
+      if (q.length >= 5) { pick(q); }
+    });
   }
 
+  /* ---------- pricing ---------- */
   function compute() {
     var loading = radioVal("calcLoading") || "kerbside";
-    var drops = parseInt($("calcDrops").value, 10);
-    if (!(drops > 0)) { drops = 0; }
-    var congestion = $("calcCongestion").checked;
+    var drops = parseInt($("calcDrops").value, 10); if (!(drops > 0)) { drops = 0; }
     var lines = [];
-
     var base = Math.max(cfg.minimumCharge, state.miles * cfg.perMileRate);
     lines.push(["Base journey (" + state.miles.toFixed(1) + " mi)", base]);
-
-    var loadingFee = (cfg.loadingAddOns && cfg.loadingAddOns[loading]) || 0;
-    if (loadingFee > 0) {
-      lines.push([loading === "twoPersonCrew" ? "2-person crew" : "Driver helps", loadingFee]);
-    }
-    if (drops > 0) { lines.push(["Extra drops \u00d7 " + drops, drops * cfg.extraDropFee]); }
-    if (congestion) { lines.push(["Central London Congestion Charge", cfg.londonCongestionCharge]); }
+    var lf = (cfg.loadingAddOns && cfg.loadingAddOns[loading]) || 0;
+    if (lf > 0) { lines.push([loading === "twoPersonCrew" ? "2-person crew" : "Driver helps", lf]); }
+    if (drops > 0) { lines.push(["Extra drops × " + drops, drops * cfg.extraDropFee]); }
+    if ($("calcCongestion").checked) { lines.push(["Central London Congestion Charge", cfg.londonCongestionCharge]); }
     if (state.collectionMiles > cfg.freeCollectionRadiusMiles) {
       lines.push(["Collection positioning (" + state.collectionMiles.toFixed(1) + " mi)", state.collectionFee]);
     }
-
     var sub = 0;
     for (var i = 0; i < lines.length; i++) { sub += lines[i][1]; }
     return { lines: lines, sub: sub };
@@ -801,62 +938,76 @@ var WORKER_CONFIG = ${JSON.stringify(cfg)};
     var low = Math.round(c.sub);
     var high = Math.ceil((c.sub * 1.15) / 5) * 5;
     if (high < low) { high = low; }
-
-    $("calcTotal").textContent = money(low) + " \u2013 " + money(high);
-
+    $("calcTotal").textContent = money(low) + " – " + money(high);
     var dist = "~" + state.miles.toFixed(1) + " road miles";
-    if (state.minutes > 0) { dist += " \u00b7 ~" + state.minutes + " min drive"; }
+    if (state.minutes > 0) { dist += " · about " + state.minutes + " min drive"; }
     $("calcDistance").textContent = dist;
-
-    var ul = $("calcLines");
-    ul.innerHTML = "";
+    var ul = $("calcLines"); ul.innerHTML = "";
     for (var i = 0; i < c.lines.length; i++) {
       var li = document.createElement("li");
-      var a = document.createElement("span");
-      a.textContent = c.lines[i][0];
-      var b = document.createElement("span");
-      b.textContent = money(c.lines[i][1]);
-      li.appendChild(a);
-      li.appendChild(b);
-      ul.appendChild(li);
+      var a = document.createElement("span"); a.textContent = c.lines[i][0];
+      var b = document.createElement("span"); b.textContent = money(c.lines[i][1]);
+      li.appendChild(a); li.appendChild(b); ul.appendChild(li);
     }
     return { low: low, high: high };
   }
 
   function syncForm() {
-    var loading = radioVal("calcLoading") || "kerbside";
-    var job = radioVal("calcJobType") || "B2B Freight";
-    var drops = parseInt($("calcDrops").value, 10);
-    if (!(drops > 0)) { drops = 0; }
-
+    var drops = parseInt($("calcDrops").value, 10); if (!(drops > 0)) { drops = 0; }
     $("collection").value = $("calcFrom").value;
     $("delivery").value = $("calcTo").value;
+    $("collectionLine").value = $("calcFromLine").value;
+    $("deliveryLine").value = $("calcToLine").value;
+    $("collectionTown").value = state.towns.from || "";
+    $("deliveryTown").value = state.towns.to || "";
     $("preferredDate").value = $("calcDate").value;
     $("preferredTime").value = $("calcTime").value;
-    $("jobType").value = job;
-    $("loading").value = loading;
+    $("jobType").value = radioVal("calcJobType") || "B2B Freight";
+    $("loading").value = radioVal("calcLoading") || "kerbside";
     $("extraDrops").value = String(drops);
     $("congestion").checked = $("calcCongestion").checked;
   }
 
+  /* ---------- map ---------- */
+  function ensureMap() {
+    if (map || typeof L === "undefined") { return map; }
+    map = L.map("map", { scrollWheelZoom: false }).setView([52.5862, -2.1288], 9);
+    L.tileLayer("https://{s}.tile.openstreetmap.org/{z}/{x}/{y}.png", {
+      maxZoom: 18,
+      attribution: "&copy; OpenStreetMap contributors"
+    }).addTo(map);
+    return map;
+  }
+
+  function drawRoute(geometry, aLabel, bLabel) {
+    var m = ensureMap();
+    if (!m || !geometry || !geometry.length) { return; }
+    if (routeLine) { m.removeLayer(routeLine); }
+    if (pinA) { m.removeLayer(pinA); }
+    if (pinB) { m.removeLayer(pinB); }
+    routeLine = L.polyline(geometry, { color: "#f5a623", weight: 5, opacity: 0.95 }).addTo(m);
+    pinA = L.marker(geometry[0]).addTo(m).bindPopup("Collection: " + aLabel);
+    pinB = L.marker(geometry[geometry.length - 1]).addTo(m).bindPopup("Delivery: " + bLabel);
+    m.fitBounds(routeLine.getBounds(), { padding: [34, 34] });
+    $("mapWrap").classList.add("on");
+    setTimeout(function () { m.invalidateSize(); }, 180);
+  }
+
+  /* ---------- whatsapp ---------- */
   function waText() {
     var est = render();
-    var loading = radioVal("calcLoading") || "kerbside";
-    var job = radioVal("calcJobType") || "B2B Freight";
-    var drops = parseInt($("calcDrops").value, 10);
-    if (!(drops > 0)) { drops = 0; }
-
+    var drops = parseInt($("calcDrops").value, 10); if (!(drops > 0)) { drops = 0; }
     var parts = [
-      "Hi Midline Courier, I'd like a quote.",
-      "",
-      "Collection: " + ($("calcFrom").value || "-"),
-      "Delivery: " + ($("calcTo").value || "-"),
+      "Hi Midline Courier, I'd like a quote.", "",
+      "Collection: " + ($("calcFromLine").value || "") + " " + ($("calcFrom").value || ""),
+      "Delivery: " + ($("calcToLine").value || "") + " " + ($("calcTo").value || ""),
       "Preferred date: " + ($("calcDate").value || "-") + " at " + ($("calcTime").value || "-"),
-      "Job type: " + job,
-      "Loading help: " + loading,
+      "Job type: " + (radioVal("calcJobType") || "B2B Freight"),
+      "Loading help: " + (radioVal("calcLoading") || "kerbside"),
       "Extra drops: " + drops,
       "Congestion Charge: " + ($("calcCongestion").checked ? "yes" : "no"),
       "Road miles: " + state.miles.toFixed(1),
+      "Drive time: " + state.minutes + " min",
       "Collection positioning: " + state.collectionMiles.toFixed(1) + " mi",
       "Estimate: " + money(est.low) + " - " + money(est.high)
     ];
@@ -871,60 +1022,60 @@ var WORKER_CONFIG = ${JSON.stringify(cfg)};
     link.href = "https://wa.me/" + cfg.whatsappDigits + "?text=" + encodeURIComponent(waText());
   }
 
-  function update() {
-    render();
-    syncForm();
-    refreshWa();
-  }
+  function update() { render(); syncForm(); refreshWa(); }
 
+  /* ---------- route ---------- */
   function recalcRoute() {
-    var from = $("calcFrom").value.trim();
-    var to = $("calcTo").value.trim();
+    var from = $("calcFrom").value.trim(), to = $("calcTo").value.trim();
     var status = $("calcStatus");
-
-    if (!from || !to) {
-      setStatus(status, "Enter both a collection and a delivery postcode.", "err");
-      return;
-    }
-
-    var btn = $("calcBtn");
-    btn.disabled = true;
-    setStatus(status, "Calculating exact route\u2026", "");
-
+    if (!from || !to) { setStatus(status, "Enter both a collection and a delivery postcode.", "err"); return; }
+    var btn = $("calcBtn"); btn.disabled = true;
+    setStatus(status, "Calculating your route…", "");
     fetch("/api/route", {
       method: "POST",
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify({ from: from, to: to })
     })
-      .then(function (res) {
-        return res.json().then(function (body) { return { ok: res.ok, body: body }; });
-      })
-      .then(function (out) {
-        if (!out.ok) { throw new Error((out.body && out.body.error) || "Route lookup failed."); }
-        state.miles = out.body.miles || state.miles;
-        state.minutes = out.body.minutes || 0;
-        state.collectionMiles = out.body.collectionMiles || 0;
-        state.collectionFee = out.body.collectionFee || 0;
-        setStatus(status, "Exact route applied.", "ok");
+      .then(function (r) { return r.json().then(function (b) { return { ok: r.ok, body: b }; }); })
+      .then(function (o) {
+        if (!o.ok) { throw new Error((o.body && o.body.error) || "Route lookup failed."); }
+        state.miles = o.body.miles || state.miles;
+        state.minutes = o.body.minutes || 0;
+        state.collectionMiles = o.body.collectionMiles || 0;
+        state.collectionFee = o.body.collectionFee || 0;
+        setStatus(status, "Route applied — price updated.", "ok");
+        $("chipMiles").textContent = state.miles.toFixed(1) + " miles";
+        $("chipTime").textContent = "about " + state.minutes + " min";
+        drawRoute(o.body.geometry, from, to);
         update();
       })
-      .catch(function (err) {
-        setStatus(status, err.message + " Price is still shown using the standard estimate.", "err");
+      .catch(function (e) {
+        setStatus(status, e.message + " Price still shown from the standard estimate.", "err");
         update();
       })
       .then(function () { btn.disabled = false; });
   }
 
-  function submitQuote(event) {
-    event.preventDefault();
-    var form = $("quoteForm");
-    var status = $("formStatus");
-    var btn = $("submitBtn");
+  /* ---------- submit ---------- */
+  function submitQuote(ev) {
+    ev.preventDefault();
+    var form = $("quoteForm"), status = $("formStatus"), btn = $("submitBtn");
 
     var name = $("name").value.trim();
     var phone = $("phone").value.trim();
-    if (!name || !phone) {
-      setStatus(status, "Please add your name and a contact phone number.", "err");
+    var pc1 = $("collection").value.trim();
+    var pc2 = $("delivery").value.trim();
+
+    ["name", "phone", "collection", "delivery"].forEach(function (id) { $(id).classList.remove("bad"); });
+
+    var problems = [];
+    if (!name) { problems.push("your name"); $("name").classList.add("bad"); }
+    if (!phone || phone.split(" ").join("").length < 10) { problems.push("a valid phone number"); $("phone").classList.add("bad"); }
+    if (!pc1) { problems.push("the collection postcode"); $("collection").classList.add("bad"); }
+    if (!pc2) { problems.push("the delivery postcode"); $("delivery").classList.add("bad"); }
+
+    if (problems.length) {
+      setStatus(status, "Please add " + problems.join(", ") + ".", "err");
       return;
     }
 
@@ -938,66 +1089,58 @@ var WORKER_CONFIG = ${JSON.stringify(cfg)};
     data.set("congestion", $("calcCongestion").checked ? "yes" : "no");
 
     btn.disabled = true;
-    setStatus(status, "Sending your quote request\u2026", "");
+    setStatus(status, "Sending your quote request…", "");
 
     fetch("/api/quote", { method: "POST", body: data })
-      .then(function (res) {
-        return res.json().then(function (body) { return { ok: res.ok, body: body }; });
-      })
-      .then(function (out) {
-        if (!out.ok) { throw new Error((out.body && out.body.error) || "Something went wrong."); }
-        setStatus(status, "Thanks " + name + " \u2014 your request is in. We'll come back with a confirmed price.", "ok");
+      .then(function (r) { return r.json().then(function (b) { return { ok: r.ok, body: b }; }); })
+      .then(function (o) {
+        if (!o.ok) { throw new Error((o.body && o.body.error) || "Something went wrong."); }
+        setStatus(status, "Thanks " + name + " — your request is in. We'll come back with a confirmed price and slot.", "ok");
         form.reset();
         $("calcDate").value = leadDate();
         $("preferredDate").value = leadDate();
         update();
       })
-      .catch(function (err) {
-        setStatus(status, err.message + " Please use the WhatsApp button below instead.", "err");
+      .catch(function (e) {
+        setStatus(status, e.message + " Please use the WhatsApp button below instead.", "err");
         refreshWa();
       })
       .then(function () { btn.disabled = false; });
   }
 
+  /* ---------- init ---------- */
   function init() {
     var d = leadDate();
-    $("calcDate").value = d;
-    $("calcDate").min = d;
-    $("preferredDate").value = d;
-    $("preferredDate").min = d;
+    $("calcDate").value = d; $("calcDate").min = d;
+    $("preferredDate").value = d; $("preferredDate").min = d;
     $("year").textContent = String(new Date().getFullYear());
+
+    attachPostcode("calcFrom", "fromSuggest", "fromTown", "from");
+    attachPostcode("calcTo", "toSuggest", "toTown", "to");
 
     $("calcBtn").addEventListener("click", recalcRoute);
     $("quoteForm").addEventListener("submit", submitQuote);
 
-    var watch = ["calcDrops", "calcCongestion", "calcFrom", "calcTo", "calcDate", "calcTime", "notes"];
+    var watch = ["calcDrops", "calcCongestion", "calcFrom", "calcTo", "calcFromLine", "calcToLine",
+                 "calcDate", "calcTime", "notes"];
     for (var i = 0; i < watch.length; i++) {
       $(watch[i]).addEventListener("input", update);
       $(watch[i]).addEventListener("change", update);
     }
 
     var radios = document.querySelectorAll('input[name="calcJobType"], input[name="calcLoading"]');
-    for (var j = 0; j < radios.length; j++) {
-      radios[j].addEventListener("change", update);
-    }
+    for (var j = 0; j < radios.length; j++) { radios[j].addEventListener("change", update); }
 
     update();
     recalcRoute();
   }
 
   try {
-    if (document.readyState === "loading") {
-      document.addEventListener("DOMContentLoaded", init);
-    } else {
-      init();
-    }
+    if (document.readyState === "loading") { document.addEventListener("DOMContentLoaded", init); }
+    else { init(); }
   } catch (e) {
     showError("The calculator could not start. Please call or WhatsApp " + cfg.phoneDisplay + " for a price.");
   }
-
-  window.addEventListener("error", function () {
-    showError("Something went wrong on this page. Please call or WhatsApp " + cfg.phoneDisplay + " and we'll quote you directly.");
-  });
 })();
 </script>
 </body>
@@ -1034,27 +1177,18 @@ export default {
         },
       });
     }
-
     if (request.method === "GET" && url.pathname === "/robots.txt") {
-      return new Response(robotsTxt(), {
-        headers: { "content-type": "text/plain; charset=utf-8" },
-      });
+      return new Response(robotsTxt(), { headers: { "content-type": "text/plain; charset=utf-8" } });
     }
-
     if (request.method === "GET" && url.pathname === "/sitemap.xml") {
-      return new Response(sitemapXml(), {
-        headers: { "content-type": "application/xml; charset=utf-8" },
-      });
+      return new Response(sitemapXml(), { headers: { "content-type": "application/xml; charset=utf-8" } });
     }
-
     if (request.method === "POST" && url.pathname === "/api/route") {
       return handleRoute(request, env);
     }
-
     if (request.method === "POST" && url.pathname === "/api/quote") {
       return handleQuote(request, env);
     }
-
     return new Response("Not Found", {
       status: 404,
       headers: { "content-type": "text/plain; charset=utf-8" },
