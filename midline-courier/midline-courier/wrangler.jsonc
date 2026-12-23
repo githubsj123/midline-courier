@@ -1,0 +1,9 @@
+{
+  "name": "midline-courier",
+  "main": "src/index.js",
+  "compatibility_date": "2026-12-23",
+  "routes": [
+    { "pattern": "midlinecourier.co.uk", "custom_domain": true },
+    { "pattern": "www.midlinecourier.co.uk", "custom_domain": true }
+  ]
+}
