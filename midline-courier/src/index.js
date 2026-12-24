@@ -548,6 +548,7 @@ footer .brand{color:#fff;margin-bottom:10px}
   <ul class="trust">
     <li>Hire &amp; reward licence</li>
     <li>Goods-in-transit insured</li>
+    <li>Public liability insured</li>
     <li>Fixed price before loading</li>
     <li>Proof of delivery as standard</li>
   </ul>
@@ -851,7 +852,7 @@ footer .brand{color:#fff;margin-bottom:10px}
 <section id="payments"><div class="wrap">
   <div class="sec-head"><h2>Payment &amp; insurance</h2></div>
   <ul class="plain">
-    <li>Hire-and-reward licence held, with goods-in-transit insurance in place.</li>
+    <li>Hire-and-reward licence held, with goods-in-transit and public liability insurance in place.</li>
     <li>Domestic jobs: 25%–50% deposit to secure the booking, with the balance due on loading.</li>
     <li>First-time B2B customers: 100% upfront.</li>
     <li>Free cancellation and free changes with 24+ hours' notice.</li>
