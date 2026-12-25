@@ -1,24 +1,8 @@
-/**
- * Midline Courier — single-file Cloudflare Worker
- * Pre-booked LWB High-Top Courier & Man & Van — Wolverhampton, West Midlands, UK-wide.
- *
- * Routes:
- *   GET  /            -> marketing + instant quote page with live route map
- *   GET  /robots.txt
- *   GET  /sitemap.xml
- *   POST /api/route   -> { from, to } -> { miles, minutes, collectionMiles, collectionFee, geometry }
- *   POST /api/quote   -> multipart/form-data -> emails the quote request via Resend
- *   *                 -> 404
- *
- * Secrets: ORS_API_KEY, RESEND_API_KEY, QUOTE_FROM_EMAIL, QUOTE_TO_EMAIL
- *
- * NOTE ON THE INLINE CLIENT SCRIPT: it lives inside a template literal, so any
- * backslash escape (\n, \d, \s) is consumed by the Worker before the browser sees
- * it. The client script therefore contains no backslashes at all — use
- * String.fromCharCode(10), [0-9], and literal characters instead.
- */
+var __defProp = Object.defineProperty;
+var __name = (target, value) => __defProp(target, "name", { value, configurable: true });
 
-const WORKER_CONFIG = {
+// src/index.js
+var WORKER_CONFIG = {
   basePostcode: "WV1 1AA",
   freeCollectionRadiusMiles: 25,
   deadheadRatePerMile: 0.9,
@@ -32,34 +16,30 @@ const WORKER_CONFIG = {
   defaultLeadHours: 48,
   phoneDisplay: "07827 904521",
   whatsappDigits: "447827904521",
-  email: "quotes@midlinecourier.co.uk",
+  email: "quotes@midlinecourier.co.uk"
 };
-
-const SITE_URL = "https://midlinecourier.co.uk";
-const MPM = 1609.344;
-const ORS_URL = "https://api.heigit.org/openrouteservice/v2/directions/driving-car/json";
-
-/* ----------------------------- helpers ---------------------------- */
-
+var SITE_URL = "https://midlinecourier.co.uk";
+var MPM = 1609.344;
+var ORS_URL = "https://api.heigit.org/openrouteservice/v2/directions/driving-car/json";
 function json(body, status) {
   return new Response(JSON.stringify(body), {
     status: status || 200,
     headers: {
       "content-type": "application/json; charset=utf-8",
-      "cache-control": "no-store",
-    },
+      "cache-control": "no-store"
+    }
   });
 }
-
+__name(json, "json");
 function clean(pc) {
   return String(pc || "").replace(/[^A-Za-z0-9]/g, "").toUpperCase();
 }
-
+__name(clean, "clean");
 async function geocode(pc) {
   const c = clean(pc);
   if (!c) throw new Error("A postcode is required.");
   const r = await fetch("https://api.postcodes.io/postcodes/" + encodeURIComponent(c), {
-    headers: { accept: "application/json" },
+    headers: { accept: "application/json" }
   });
   if (!r.ok) throw new Error("We could not find the postcode " + String(pc).trim() + ".");
   const d = await r.json();
@@ -69,7 +49,7 @@ async function geocode(pc) {
   }
   return [x.longitude, x.latitude];
 }
-
+__name(geocode, "geocode");
 async function drive(coords, env) {
   if (!env.ORS_API_KEY) throw new Error("Routing is not configured on this Worker.");
   const r = await fetch(ORS_URL, {
@@ -77,9 +57,9 @@ async function drive(coords, env) {
     headers: {
       Authorization: String(env.ORS_API_KEY || "").trim(),
       "Content-Type": "application/json",
-      accept: "application/json",
+      accept: "application/json"
     },
-    body: JSON.stringify({ coordinates: coords }),
+    body: JSON.stringify({ coordinates: coords })
   });
   if (!r.ok) {
     let detail = "";
@@ -93,28 +73,25 @@ async function drive(coords, env) {
   const d = await r.json();
   const route = d && d.routes && d.routes[0];
   const feat = d && d.features && d.features[0];
-  const s = (route && route.summary) || (feat && feat.properties && feat.properties.summary);
+  const s = route && route.summary || feat && feat.properties && feat.properties.summary;
   if (!s || typeof s.distance !== "number") throw new Error("ORS returned no route summary.");
-
   let geom = [];
   if (route && route.geometry) {
     if (typeof route.geometry === "string") {
       geom = decodePolyline(route.geometry);
     } else if (Array.isArray(route.geometry)) {
-      geom = route.geometry.map((pt) => (Array.isArray(pt) ? [pt[1], pt[0]] : pt));
+      geom = route.geometry.map((pt) => Array.isArray(pt) ? [pt[1], pt[0]] : pt);
     }
   } else if (feat && feat.geometry && feat.geometry.coordinates) {
     geom = feat.geometry.coordinates.map((pt) => [pt[1], pt[0]]);
   }
-
   return {
     miles: s.distance / MPM,
     minutes: (s.duration || 0) / 60,
-    geometry: geom,
+    geometry: geom
   };
 }
-
-/** Decode an ORS encoded polyline into [[lat, lng], ...] for Leaflet. */
+__name(drive, "drive");
 function decodePolyline(str) {
   const out = [];
   if (!str) return out;
@@ -127,25 +104,23 @@ function decodePolyline(str) {
     let result = 0;
     do {
       b = str.charCodeAt(i++) - 63;
-      result |= (b & 0x1f) << shift;
+      result |= (b & 31) << shift;
       shift += 5;
-    } while (b >= 0x20);
+    } while (b >= 32);
     lat += result & 1 ? ~(result >> 1) : result >> 1;
     shift = 0;
     result = 0;
     do {
       b = str.charCodeAt(i++) - 63;
-      result |= (b & 0x1f) << shift;
+      result |= (b & 31) << shift;
       shift += 5;
-    } while (b >= 0x20);
+    } while (b >= 32);
     lng += result & 1 ? ~(result >> 1) : result >> 1;
     out.push([lat / 1e5, lng / 1e5]);
   }
   return out;
 }
-
-/* --------------------------- POST /api/route ---------------------- */
-
+__name(decodePolyline, "decodePolyline");
 async function handleRoute(request, env) {
   let p;
   try {
@@ -158,15 +133,12 @@ async function handleRoute(request, env) {
   if (!clean(from) || !clean(to)) {
     return json({ error: "Both a collection and a delivery postcode are required." }, 400);
   }
-
   try {
     const pair = await Promise.all([geocode(WORKER_CONFIG.basePostcode), geocode(from)]);
     const dest = await geocode(to);
     const both = await Promise.all([drive([pair[0], pair[1]], env), drive([pair[1], dest], env)]);
-
     const cm = both[0].miles;
     const fee = Math.max(0, cm - WORKER_CONFIG.freeCollectionRadiusMiles) * WORKER_CONFIG.deadheadRatePerMile;
-
     return json({
       miles: Math.round(both[1].miles * 10) / 10,
       minutes: Math.round(both[1].minutes),
@@ -174,37 +146,31 @@ async function handleRoute(request, env) {
       collectionFee: Math.round(fee * 100) / 100,
       geometry: both[1].geometry,
       collectionPoint: [pair[1][1], pair[1][0]],
-      deliveryPoint: [dest[1], dest[0]],
+      deliveryPoint: [dest[1], dest[0]]
     });
   } catch (e) {
     return json({ error: e.message || "Route calculation failed." }, 502);
   }
 }
-
-/* --------------------------- POST /api/quote ---------------------- */
-
+__name(handleRoute, "handleRoute");
 async function handleQuote(request, env) {
   if (!env.RESEND_API_KEY || !env.QUOTE_FROM_EMAIL || !env.QUOTE_TO_EMAIL) {
     return json({ error: "Quote email delivery is not configured on this Worker." }, 500);
   }
-
   let form;
   try {
     form = await request.formData();
   } catch {
     return json({ error: "Expected multipart/form-data." }, 400);
   }
-
-  const f = (k) => {
+  const f = /* @__PURE__ */ __name((k) => {
     const v = form.get(k);
     return typeof v === "string" ? v.trim() : "";
-  };
-
+  }, "f");
   const name = f("name");
   const phone = f("phone");
   const collection = f("collection");
   const delivery = f("delivery");
-
   const missing = [];
   if (!name) missing.push("name");
   if (!phone) missing.push("phone number");
@@ -216,8 +182,7 @@ async function handleQuote(request, env) {
   if (clean(phone).length < 10) {
     return json({ error: "Please enter a valid UK phone number." }, 400);
   }
-
-  const subject = "Quote request — " + collection + " to " + delivery;
+  const subject = "Quote request \u2014 " + collection + " to " + delivery;
   const text = [
     "New quote request from the Midline Courier website.",
     "",
@@ -244,35 +209,33 @@ async function handleQuote(request, env) {
     "",
     "Road miles: " + (f("miles") || "not calculated"),
     "Drive time (minutes): " + (f("minutes") || "not calculated"),
-    "Collection positioning: " + (f("collectionMiles") || "0") + " mi / " + (f("collectionFee") || "£0"),
+    "Collection positioning: " + (f("collectionMiles") || "0") + " mi / " + (f("collectionFee") || "\xA30"),
     "Indicative estimate: " + (f("estimate") || "not calculated"),
     "",
     "Notes:",
     f("notes") || "(none)",
     "",
-    "Sent from midlinecourier.co.uk",
+    "Sent from midlinecourier.co.uk"
   ].join("\n");
-
   let r;
   try {
     r = await fetch("https://api.resend.com/emails", {
       method: "POST",
       headers: {
         Authorization: "Bearer " + env.RESEND_API_KEY,
-        "Content-Type": "application/json",
+        "Content-Type": "application/json"
       },
       body: JSON.stringify({
         from: env.QUOTE_FROM_EMAIL,
         to: [env.QUOTE_TO_EMAIL],
-        reply_to: f("email") || undefined,
+        reply_to: f("email") || void 0,
         subject,
-        text,
-      }),
+        text
+      })
     });
   } catch {
     return json({ error: "We could not reach the email service. Please use WhatsApp instead." }, 502);
   }
-
   if (!r.ok) {
     let d = "";
     try {
@@ -282,71 +245,71 @@ async function handleQuote(request, env) {
     }
     return json({ error: "Resend " + r.status + ": " + d.slice(0, 160) }, 502);
   }
-
   return json({ ok: true });
 }
-
-/* ------------------------------- page ----------------------------- */
-
+__name(handleQuote, "handleQuote");
 async function handleAddress(request, env) {
   const url = new URL(request.url);
   const pc = clean(url.searchParams.get("postcode") || "");
   if (!pc) return json({ error: "A postcode is required." }, 400);
   if (!env.ADDRESS_API_KEY) return json({ addresses: [], configured: false });
-
   const key = encodeURIComponent(String(env.ADDRESS_API_KEY).trim());
   const spaced = pc.length > 3 ? pc.slice(0, pc.length - 3) + " " + pc.slice(-3) : pc;
   const candidates = [
     "https://api.ideal-postcodes.co.uk/v1/postcodes/" + encodeURIComponent(spaced) + "?api_key=" + key
   ];
-
   let r = null;
   let lastErr = "";
   for (const candidate of candidates) {
     try {
       const attempt = await fetch(candidate, { headers: { accept: "application/json" } });
-      if (attempt.ok) { r = attempt; break; }
+      if (attempt.ok) {
+        r = attempt;
+        break;
+      }
       let d = "";
-      try { d = await attempt.text(); } catch { d = ""; }
-      lastErr = attempt.status + " on " + candidate.split("?")[0].replace("https://api.getaddress.io", "") + " — " + d.slice(0, 120);
+      try {
+        d = await attempt.text();
+      } catch {
+        d = "";
+      }
+      lastErr = attempt.status + " on " + candidate.split("?")[0].replace("https://api.getaddress.io", "") + " \u2014 " + d.slice(0, 120);
     } catch (e) {
       lastErr = "network error: " + String(e.message || e).slice(0, 100);
     }
   }
-
-  if (!r) return json({ error: "Address lookup failed — " + lastErr }, 502);
-
+  if (!r) return json({ error: "Address lookup failed \u2014 " + lastErr }, 502);
   const data = await r.json();
   const list = (data.result || []).map((a) => ({
     line: [a.line_1, a.line_2, a.line_3, a.line_4].filter(Boolean).join(", "),
     town: a.post_town || "",
     postcode: a.postcode || ""
   })).filter((a) => a.line);
-
   return json({ addresses: list, configured: true });
 }
-
-/* --------------------------- bookings ---------------------------- */
-
-const DEPOSIT_PERCENT = 25;
-const VAT_REGISTERED = false;
-const VAT_RATE = 0.2;
-const BANK = { bank: "Lloyds", name: "Sanjay Mander", sort: "77-33-02", account: "63037268" };
-
-function money2(pence) { return "£" + (Math.round(pence) / 100).toFixed(2); }
-
+__name(handleAddress, "handleAddress");
+var DEPOSIT_PERCENT = 25;
+var VAT_REGISTERED = false;
+var VAT_RATE = 0.2;
+var BANK = { bank: "Lloyds", name: "Sanjay Mander", sort: "77-33-02", account: "63037268" };
+function money2(pence) {
+  return "\xA3" + (Math.round(pence) / 100).toFixed(2);
+}
+__name(money2, "money2");
 function newRef() {
   return "MC-" + Date.now().toString(36).toUpperCase() + Math.random().toString(36).slice(2, 5).toUpperCase();
 }
-
-async function saveBooking(env, b) { await env.BOOKINGS.put("booking:" + b.ref, JSON.stringify(b)); }
-
+__name(newRef, "newRef");
+async function saveBooking(env, b) {
+  await env.BOOKINGS.put("booking:" + b.ref, JSON.stringify(b));
+}
+__name(saveBooking, "saveBooking");
 async function loadBooking(env, ref) {
   if (!ref) return null;
   const raw = await env.BOOKINGS.get("booking:" + ref);
   return raw ? JSON.parse(raw) : null;
 }
-
+__name(loadBooking, "loadBooking");
 async function listBookings(env) {
   const list = await env.BOOKINGS.list({ prefix: "booking:", limit: 200 });
   const out = [];
@@ -354,10 +317,10 @@ async function listBookings(env) {
     const raw = await env.BOOKINGS.get(k.name);
     if (raw) out.push(JSON.parse(raw));
   }
-  out.sort((a, b) => (a.created < b.created ? 1 : -1));
+  out.sort((a, b) => a.created < b.created ? 1 : -1);
   return out;
 }
-
+__name(listBookings, "listBookings");
 function invoiceText(b, kind) {
   const total = b.totalPence;
   const paid = b.paidPence || 0;
@@ -370,9 +333,9 @@ function invoiceText(b, kind) {
   L.push(WORKER_CONFIG.email + "  |  " + WORKER_CONFIG.phoneDisplay);
   if (VAT_REGISTERED) L.push("VAT No: " + (b.vatNumber || "PENDING"));
   L.push("");
-  L.push(kind === "final" ? "INVOICE - PAID IN FULL" : (b.status === "deposit_paid" ? "INVOICE - DEPOSIT RECEIVED" : "INVOICE - DEPOSIT DUE"));
+  L.push(kind === "final" ? "INVOICE - PAID IN FULL" : b.status === "deposit_paid" ? "INVOICE - DEPOSIT RECEIVED" : "INVOICE - DEPOSIT DUE");
   L.push("Invoice: " + b.ref + "-" + (kind === "final" ? "2" : "1"));
-  L.push("Date: " + new Date().toISOString().slice(0, 10));
+  L.push("Date: " + (/* @__PURE__ */ new Date()).toISOString().slice(0, 10));
   L.push("");
   L.push("Customer: " + b.name);
   L.push("Phone: " + b.phone);
@@ -411,7 +374,7 @@ function invoiceText(b, kind) {
   L.push("Hire-and-reward insurance held. Goods-in-transit and public liability insured.");
   return L.join(String.fromCharCode(10));
 }
-
+__name(invoiceText, "invoiceText");
 async function sendInvoice(env, b, kind, toCustomer) {
   if (!env.RESEND_API_KEY || !env.QUOTE_FROM_EMAIL || !env.QUOTE_TO_EMAIL) return;
   const subject = kind === "final" ? "Invoice " + b.ref + "-2 - paid in full" : "Invoice " + b.ref + "-1 - deposit due";
@@ -421,14 +384,19 @@ async function sendInvoice(env, b, kind, toCustomer) {
     await fetch("https://api.resend.com/emails", {
       method: "POST",
       headers: { Authorization: "Bearer " + env.RESEND_API_KEY, "Content-Type": "application/json" },
-      body: JSON.stringify({ from: env.QUOTE_FROM_EMAIL, to: to, subject: subject, text: invoiceText(b, kind) })
+      body: JSON.stringify({ from: env.QUOTE_FROM_EMAIL, to, subject, text: invoiceText(b, kind) })
     });
-  } catch {}
+  } catch {
+  }
 }
-
+__name(sendInvoice, "sendInvoice");
 async function handleBooking(request, env) {
   let p;
-  try { p = await request.json(); } catch { return json({ error: "Expected JSON." }, 400); }
+  try {
+    p = await request.json();
+  } catch {
+    return json({ error: "Expected JSON." }, 400);
+  }
   const nm = String(p.name || "").trim();
   const ph = String(p.phone || "").trim();
   const col = clean(p.collection);
@@ -436,20 +404,22 @@ async function handleBooking(request, env) {
   if (!nm || !ph || !col || !del) return json({ error: "Name, phone and both postcodes are required." }, 400);
   const low = Math.round(Number(p.estimateLow) || 0);
   const high = Math.round(Number(p.estimateHigh) || 0);
-  const totalPence = Math.round(((low + high) / 2) * 100);
+  const totalPence = Math.round((low + high) / 2 * 100);
   const b = {
     ref: newRef(),
-    created: new Date().toISOString(),
-    name: nm, phone: ph,
+    created: (/* @__PURE__ */ new Date()).toISOString(),
+    name: nm,
+    phone: ph,
     email: String(p.email || "").trim(),
-    collection: col, delivery: del,
+    collection: col,
+    delivery: del,
     collectionLine: String(p.collectionLine || "").trim(),
     deliveryLine: String(p.deliveryLine || "").trim(),
     jobDate: String(p.jobDate || ""),
     jobType: String(p.jobType || ""),
     miles: String(p.miles || ""),
     notes: String(p.notes || ""),
-    totalPence: totalPence,
+    totalPence,
     depositPence: Math.round(totalPence * DEPOSIT_PERCENT / 100),
     paidPence: 0,
     status: "awaiting_deposit"
@@ -458,18 +428,18 @@ async function handleBooking(request, env) {
   await sendInvoice(env, b, "deposit", true);
   return json({ ok: true, ref: b.ref, depositPence: b.depositPence, totalPence: b.totalPence });
 }
-
+__name(handleBooking, "handleBooking");
 async function handleDeclare(request, env, ref) {
   const b = await loadBooking(env, ref);
   if (!b) return json({ error: "Booking not found." }, 404);
   b.status = "deposit_declared";
   b.paidPence = b.depositPence;
-  b.declaredAt = new Date().toISOString();
+  b.declaredAt = (/* @__PURE__ */ new Date()).toISOString();
   await saveBooking(env, b);
   await sendInvoice(env, b, "deposit", true);
   return new Response("", { status: 303, headers: { location: "/pay/" + ref } });
 }
-
+__name(handleDeclare, "handleDeclare");
 async function handleDeposit(request, env) {
   let ref = "";
   let key = "";
@@ -488,12 +458,12 @@ async function handleDeposit(request, env) {
   if (!b) return json({ error: "Booking not found." }, 404);
   b.status = "deposit_paid";
   b.paidPence = b.depositPence;
-  b.depositPaidAt = new Date().toISOString();
+  b.depositPaidAt = (/* @__PURE__ */ new Date()).toISOString();
   await saveBooking(env, b);
   await sendInvoice(env, b, "deposit", true);
   return new Response("", { status: 303, headers: { location: "/admin?key=" + encodeURIComponent(key) } });
 }
-
+__name(handleDeposit, "handleDeposit");
 async function handleComplete(request, env) {
   let ref = "";
   let key = "";
@@ -512,39 +482,30 @@ async function handleComplete(request, env) {
   if (!b) return json({ error: "Booking not found." }, 404);
   b.status = "complete";
   b.paidPence = b.totalPence;
-  b.completedAt = new Date().toISOString();
+  b.completedAt = (/* @__PURE__ */ new Date()).toISOString();
   await saveBooking(env, b);
   await sendInvoice(env, b, "final", true);
   return new Response("", { status: 303, headers: { location: "/admin?key=" + encodeURIComponent(key) } });
 }
-
+__name(handleComplete, "handleComplete");
 function pageShell(title, inner) {
   const css = "body{margin:0;font-family:-apple-system,BlinkMacSystemFont,Segoe UI,Roboto,Arial,sans-serif;background:#f5f7fa;color:#0a1622;line-height:1.6}.wrap{max-width:640px;margin:0 auto;padding:28px 18px}.card{background:#fff;border:1px solid #e2e8f0;border-radius:16px;padding:22px;margin-bottom:16px}h1{font-size:1.4rem;margin:0 0 12px}h2{font-size:1.05rem;margin:0 0 8px}.row{display:flex;justify-content:space-between;gap:12px;padding:7px 0;border-top:1px dashed #e2e8f0}.row:first-of-type{border-top:0}.k{color:#5d6f80}.v{font-weight:700}.btn{display:inline-block;padding:13px 20px;border-radius:999px;background:#0a1622;color:#fff;text-decoration:none;font-weight:700;border:0;cursor:pointer;font-size:.95rem}.btn.amber{background:#f5a623;color:#241703}.muted{color:#5d6f80;font-size:.88rem}input{width:100%;padding:12px;border:1px solid #e2e8f0;border-radius:10px;margin-bottom:10px;font-size:1rem}";
   return "<!DOCTYPE html><html lang=en-GB><head><meta charset=utf-8><meta name=viewport content='width=device-width, initial-scale=1'><title>" + title + "</title><style>" + css + "</style></head><body><div class=wrap>" + inner + "</div></body></html>";
 }
-
+__name(pageShell, "pageShell");
 function renderPayPage(b) {
   if (!b) return new Response(pageShell("Not found", "<div class=card><h1>Booking not found</h1><p class=muted>Check your reference.</p></div>"), { status: 404, headers: { "content-type": "text/html; charset=utf-8" } });
   const paid = b.status !== "awaiting_deposit";
-  let inner = "<div class=card><h1>Deposit for " + b.ref + "</h1><p class=muted>" + b.collection + " to " + b.delivery + "</p>" +
-    "<div class=row><span class=k>Job total</span><span class=v>" + money2(b.totalPence) + "</span></div>" +
-    "<div class=row><span class=k>Deposit due (" + DEPOSIT_PERCENT + "%)</span><span class=v>" + money2(b.depositPence) + "</span></div>" +
-    "<div class=row><span class=k>Balance on completion</span><span class=v>" + money2(b.totalPence - b.depositPence) + "</span></div></div>";
+  let inner = "<div class=card><h1>Deposit for " + b.ref + "</h1><p class=muted>" + b.collection + " to " + b.delivery + "</p><div class=row><span class=k>Job total</span><span class=v>" + money2(b.totalPence) + "</span></div><div class=row><span class=k>Deposit due (" + DEPOSIT_PERCENT + "%)</span><span class=v>" + money2(b.depositPence) + "</span></div><div class=row><span class=k>Balance on completion</span><span class=v>" + money2(b.totalPence - b.depositPence) + "</span></div></div>";
   if (paid) {
     inner += "<div class=card><h2>Deposit received</h2><p class=muted>Thank you. Your invoice has been emailed. We will confirm once the transfer clears.</p></div>";
   } else {
-    inner += "<div class=card><h2>Pay by bank transfer</h2>" +
-      "<div class=row><span class=k>Bank</span><span class=v>" + BANK.bank + "</span></div>" +
-      "<div class=row><span class=k>Account name</span><span class=v>" + BANK.name + "</span></div>" +
-      "<div class=row><span class=k>Sort code</span><span class=v>" + BANK.sort + "</span></div>" +
-      "<div class=row><span class=k>Account number</span><span class=v>" + BANK.account + "</span></div>" +
-      "<div class=row><span class=k>Reference</span><span class=v>" + b.ref + "</span></div>" +
-      "<p class=muted style='margin-top:14px'>Send the deposit using the reference above. As soon as it lands we will email your confirmation and invoice, normally within one working day.</p></div>";
+    inner += "<div class=card><h2>Pay by bank transfer</h2><div class=row><span class=k>Bank</span><span class=v>" + BANK.bank + "</span></div><div class=row><span class=k>Account name</span><span class=v>" + BANK.name + "</span></div><div class=row><span class=k>Sort code</span><span class=v>" + BANK.sort + "</span></div><div class=row><span class=k>Account number</span><span class=v>" + BANK.account + "</span></div><div class=row><span class=k>Reference</span><span class=v>" + b.ref + "</span></div><p class=muted style='margin-top:14px'>Send the deposit using the reference above. As soon as it lands we will email your confirmation and invoice, normally within one working day.</p></div>";
     inner += "<div class=card><h2>Need to arrange something different?</h2><p class=muted>Call <a href='tel:+" + WORKER_CONFIG.whatsappDigits + "'>" + WORKER_CONFIG.phoneDisplay + "</a> or <a href='https://wa.me/" + WORKER_CONFIG.whatsappDigits + "'>WhatsApp us</a> quoting " + b.ref + " and we will sort it out with you.</p></div>";
   }
   return new Response(pageShell("Pay deposit - " + b.ref, inner), { headers: { "content-type": "text/html; charset=utf-8", "cache-control": "no-store" } });
 }
-
+__name(renderPayPage, "renderPayPage");
 async function renderAdmin(env, key) {
   if (!env.ADMIN_KEY || key !== env.ADMIN_KEY) {
     return new Response(pageShell("Admin", "<div class=card><h1>Not authorised</h1><p class=muted>Add ?key=YOUR_ADMIN_KEY</p></div>"), { status: 401, headers: { "content-type": "text/html; charset=utf-8" } });
@@ -552,19 +513,16 @@ async function renderAdmin(env, key) {
   const all = await listBookings(env);
   let rows = "";
   for (const b of all) {
-    rows += "<div class=card><h2>" + b.ref + " - " + b.status + "</h2><p class=muted>" + b.name + " | " + b.phone + " | " + b.collection + " to " + b.delivery + "</p>" +
-      "<div class=row><span class=k>Total</span><span class=v>" + money2(b.totalPence) + "</span></div>" +
-      "<div class=row><span class=k>Deposit</span><span class=v>" + money2(b.depositPence) + "</span></div></div>";
+    rows += "<div class=card><h2>" + b.ref + " - " + b.status + "</h2><p class=muted>" + b.name + " | " + b.phone + " | " + b.collection + " to " + b.delivery + "</p><div class=row><span class=k>Total</span><span class=v>" + money2(b.totalPence) + "</span></div><div class=row><span class=k>Deposit</span><span class=v>" + money2(b.depositPence) + "</span></div></div>";
   }
-  const form = "<div class=card><h2>Mark deposit received</h2><form method=POST action='/api/admin/deposit'><input name=ref placeholder=MC-XXXX><input type=hidden name=key value='" + key + "'><button class='btn amber' type=submit>Mark deposit received</button></form></div>" + "<div class=card><h2>Mark a job complete</h2><form method=POST action='/api/admin/complete'><input name=ref placeholder=MC-XXXX><input type=hidden name=key value='" + key + "'><button class='btn' type=submit>Mark complete and invoice</button></form></div>";
+  const form = "<div class=card><h2>Mark deposit received</h2><form method=POST action='/api/admin/deposit'><input name=ref placeholder=MC-XXXX><input type=hidden name=key value='" + key + "'><button class='btn amber' type=submit>Mark deposit received</button></form></div><div class=card><h2>Mark a job complete</h2><form method=POST action='/api/admin/complete'><input name=ref placeholder=MC-XXXX><input type=hidden name=key value='" + key + "'><button class='btn' type=submit>Mark complete and invoice</button></form></div>";
   return new Response(pageShell("Bookings", "<h1>Bookings</h1>" + form + (rows || "<div class=card><p class=muted>No bookings yet.</p></div>")), { headers: { "content-type": "text/html; charset=utf-8", "cache-control": "no-store" } });
 }
-
+__name(renderAdmin, "renderAdmin");
 function renderPage() {
   const c = WORKER_CONFIG;
   const tel = "tel:+" + c.whatsappDigits;
   const wa = "https://wa.me/" + c.whatsappDigits;
-
   const ld = {
     "@context": "https://schema.org",
     "@type": "MovingCompany",
@@ -572,21 +530,19 @@ function renderPage() {
     url: SITE_URL + "/",
     telephone: "+" + c.whatsappDigits,
     email: c.email,
-    description:
-      "Pre-booked LWB high-top courier and man and van service based in Wolverhampton, covering the West Midlands and UK-wide runs.",
+    description: "Pre-booked LWB high-top courier and man and van service based in Wolverhampton, covering the West Midlands and UK-wide runs.",
     areaServed: [
       { "@type": "City", name: "Wolverhampton" },
       { "@type": "AdministrativeArea", name: "West Midlands" },
-      { "@type": "Country", name: "United Kingdom" },
+      { "@type": "Country", name: "United Kingdom" }
     ],
     address: {
       "@type": "PostalAddress",
       addressLocality: "Wolverhampton",
       addressRegion: "West Midlands",
-      addressCountry: "GB",
-    },
+      addressCountry: "GB"
+    }
   };
-
   return `<!DOCTYPE html>
 <html lang="en-GB">
 <head>
@@ -599,9 +555,10 @@ function renderPage() {
 <link rel="icon" href="data:image/svg+xml,%3Csvg%20xmlns='http://www.w3.org/2000/svg'%20viewBox='0%200%2064%2064'%3E%3Crect%20width='64'%20height='64'%20rx='12'%20fill='%230a1622'/%3E%3Cpath%20d='M14%2046V18h7l11%2015%2011-15h7v28h-7V30l-11%2015-11-15v16z'%20fill='%23f5a623'/%3E%3C/svg%3E">
 <meta property="og:type" content="website">
 <meta property="og:site_name" content="Midline Courier">
-<meta property="og:title" content="LWB Courier &amp; Man &amp; Van Wolverhampton — Instant Price">
+<meta property="og:title" content="LWB Courier &amp; Man &amp; Van Wolverhampton \u2014 Instant Price">
 <meta property="og:description" content="Instant online price with a live route map. West Midlands and UK-wide runs.">
 <meta property="og:url" content="${SITE_URL}/">
+<meta property="og:image" content="https://raw.githubusercontent.com/githubsj123/midline-courier/284d1146f390438b9887942fa355d78c4e2ab068/hero-van.jpg">
 <meta property="og:locale" content="en_GB">
 <meta name="twitter:card" content="summary_large_image">
 <meta name="robots" content="index, follow">
@@ -609,7 +566,7 @@ function renderPage() {
 <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
 <link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Inter:wght@400;600;800;900&display=swap">
 <link rel="stylesheet" href="https://unpkg.com/leaflet@1.9.4/dist/leaflet.css">
-<script type="application/ld+json">${JSON.stringify(ld)}</script>
+<script type="application/ld+json">${JSON.stringify(ld)}<\/script>
 <style>
 :root{
   --ink:#0a1622;--ink2:#12283d;--ink3:#1b3a55;
@@ -639,7 +596,7 @@ p{margin:0 0 .9rem}a{color:var(--ink3)}
 .head a.tel:hover{background:rgba(255,255,255,.1)}
 
 /* hero */
-.hero{background:linear-gradient(rgba(10,22,34,.86),rgba(18,40,61,.94)),url('/images/hero-van.jpg') center/cover no-repeat,radial-gradient(1200px 500px at 80% -10%,rgba(245,166,35,.18),transparent 60%),linear-gradient(180deg,var(--ink),var(--ink2));color:#fff;padding:44px 0 52px;text-align:center}
+.hero{background:linear-gradient(rgba(10,22,34,.86),rgba(18,40,61,.94)),url('https://raw.githubusercontent.com/githubsj123/midline-courier/284d1146f390438b9887942fa355d78c4e2ab068/hero-van.jpg') center/cover no-repeat,radial-gradient(1200px 500px at 80% -10%,rgba(245,166,35,.18),transparent 60%),linear-gradient(180deg,var(--ink),var(--ink2));color:#fff;padding:44px 0 52px;text-align:center}
 .hero h1{font-size:2.05rem;max-width:24ch;margin-left:auto;margin-right:auto}.hero .lede{margin-left:auto;margin-right:auto}.hero .cta{justify-content:center}.trust{justify-content:center;max-width:780px;margin-left:auto;margin-right:auto}
 .hero .lede{color:#c3d2e0;font-size:1rem;max-width:52ch}
 .hero .cta{display:flex;gap:10px;flex-wrap:wrap;margin-top:20px}
@@ -774,10 +731,10 @@ footer .brand{color:#fff;margin-bottom:10px}
 .hero .trust{display:flex;flex-wrap:wrap;justify-content:center;align-items:stretch;gap:8px;margin:22px auto 0;width:100%;max-width:100%;padding:0;list-style:none}.hero .trust li{flex:0 1 auto;white-space:normal;text-align:center;padding:8px 10px;font-size:.76rem}
 @media(max-width:480px){.hero h1{font-size:1.6rem}.hero{padding:32px 0 38px}.hero .lede{font-size:.94rem}}
 </style>
-<script type="application/ld+json">{"@context":"https://schema.org","@type":"FAQPage","mainEntity":[{"@type":"Question","name":"How much notice do you need?","acceptedAnswer":{"@type":"Answer","text":"At least 48 hours. This is a pre-booked service, not an on-demand one."}},{"@type":"Question","name":"Is the price on this page the final price?","acceptedAnswer":{"@type":"Answer","text":"It is a working estimate based on road miles and the options you pick. We confirm the final figure before we load."}},{"@type":"Question","name":"What is not included?","acceptedAnswer":{"@type":"Answer","text":"Tolls, parking, waiting time beyond 30 free minutes at 25 pounds per hour, and ferry crossings."}},{"@type":"Question","name":"Are you insured?","acceptedAnswer":{"@type":"Answer","text":"Yes. Hire-and-reward insurance held, with goods-in-transit and public liability cover in place."}},{"@type":"Question","name":"Can I cancel?","acceptedAnswer":{"@type":"Answer","text":"Free cancellation and free changes with 24 or more hours notice."}}]}</script>
+<script type="application/ld+json">{"@context":"https://schema.org","@type":"FAQPage","mainEntity":[{"@type":"Question","name":"How much notice do you need?","acceptedAnswer":{"@type":"Answer","text":"At least 48 hours. This is a pre-booked service, not an on-demand one."}},{"@type":"Question","name":"Is the price on this page the final price?","acceptedAnswer":{"@type":"Answer","text":"It is a working estimate based on road miles and the options you pick. We confirm the final figure before we load."}},{"@type":"Question","name":"What is not included?","acceptedAnswer":{"@type":"Answer","text":"Tolls, parking, waiting time beyond 30 free minutes at 25 pounds per hour, and ferry crossings."}},{"@type":"Question","name":"Are you insured?","acceptedAnswer":{"@type":"Answer","text":"Yes. Hire-and-reward insurance held, with goods-in-transit and public liability cover in place."}},{"@type":"Question","name":"Can I cancel?","acceptedAnswer":{"@type":"Answer","text":"Free cancellation and free changes with 24 or more hours notice."}}]}<\/script>
 </head>
 <body>
-<script>window.onerror=function(m,u,l){var b=document.getElementById("jsError");if(b){b.style.display="block";b.textContent="Page error: "+m+" (line "+l+"). Please call or WhatsApp ${c.phoneDisplay} for a price.";}return false;};</script>
+<script>window.onerror=function(m,u,l){var b=document.getElementById("jsError");if(b){b.style.display="block";b.textContent="Page error: "+m+" (line "+l+"). Please call or WhatsApp ${c.phoneDisplay} for a price.";}return false;};<\/script>
 
 <header class="head"><div class="wrap">
   <div class="brand">Midline<span>Courier</span></div>
@@ -787,7 +744,7 @@ footer .brand{color:#fff;margin-bottom:10px}
 <div class="hero"><div class="wrap">
   <div class="eyebrow">Wolverhampton &middot; West Midlands &middot; UK-wide</div>
   <h1>Pre-booked LWB High-Top Courier &amp; Man &amp; Van in Wolverhampton</h1>
-  <p class="lede">Instant online price with a live route map. Long-wheelbase, high-top van work for businesses and households — planned ${c.defaultLeadHours} hours ahead so the price is fixed before we load.</p>
+  <p class="lede">Instant online price with a live route map. Long-wheelbase, high-top van work for businesses and households \u2014 planned ${c.defaultLeadHours} hours ahead so the price is fixed before we load.</p>
   <div class="cta">
     <a class="btn btn-amber" href="#quote">Get my price</a>
     <a class="btn btn-wa" href="${wa}" rel="noopener">WhatsApp us</a>
@@ -807,7 +764,7 @@ footer .brand{color:#fff;margin-bottom:10px}
   <div class="sec-head">
     <div class="eyebrow">Step 1</div>
     <h2>Build your price</h2>
-    <p class="muted">Pick your addresses and the price updates instantly — no account, no waiting for a callback.</p>
+    <p class="muted">Pick your addresses and the price updates instantly \u2014 no account, no waiting for a callback.</p>
   </div>
 
   <div class="card">
@@ -852,21 +809,21 @@ footer .brand{color:#fff;margin-bottom:10px}
       <label>Loading help</label>
       <div class="seg three" role="radiogroup" aria-label="Loading help">
         <label><input type="radio" name="calcLoading" value="kerbside" checked><span>Kerbside</span></label>
-        <label><input type="radio" name="calcLoading" value="driverHelps"><span>Driver helps +£${c.loadingAddOns.driverHelps}</span></label>
-        <label><input type="radio" name="calcLoading" value="twoPersonCrew"><span>2-person crew +£${c.loadingAddOns.twoPersonCrew}</span></label>
+        <label><input type="radio" name="calcLoading" value="driverHelps"><span>Driver helps +\xA3${c.loadingAddOns.driverHelps}</span></label>
+        <label><input type="radio" name="calcLoading" value="twoPersonCrew"><span>2-person crew +\xA3${c.loadingAddOns.twoPersonCrew}</span></label>
       </div>
     </div>
 
     <div class="row two">
       <div class="field">
-        <label for="calcDrops">Extra drops (£${c.extraDropFee} each)</label>
+        <label for="calcDrops">Extra drops (\xA3${c.extraDropFee} each)</label>
         <input id="calcDrops" type="number" min="0" max="10" step="1" value="0" inputmode="numeric">
       </div>
       <div class="field">
         <label>Central London</label>
         <label class="check" for="calcCongestion">
           <input id="calcCongestion" type="checkbox">
-          <span>Congestion Charge applies (+£${c.londonCongestionCharge})</span>
+          <span>Congestion Charge applies (+\xA3${c.londonCongestionCharge})</span>
         </label>
       </div>
     </div>
@@ -888,7 +845,7 @@ footer .brand{color:#fff;margin-bottom:10px}
     <div class="est" aria-live="polite">
       <div class="est-top">
         <span class="muted" id="calcDistance">~16.5 road miles</span>
-        <strong id="calcTotal">£65 – £75</strong>
+        <strong id="calcTotal">\xA365 \u2013 \xA375</strong>
       </div>
       <ul class="lines" id="calcLines"></ul>
     </div>
@@ -896,15 +853,15 @@ footer .brand{color:#fff;margin-bottom:10px}
     <div class="mapwrap" id="mapWrap">
       <div id="map"></div>
       <div class="mapbar">
-        <span class="chip" id="chipMiles">—</span>
-        <span class="chip amber" id="chipTime">—</span>
+        <span class="chip" id="chipMiles">\u2014</span>
+        <span class="chip amber" id="chipTime">\u2014</span>
       </div>
     </div>
 
     <p class="muted" style="margin-top:14px">
-      Collection positioning is charged at £${c.deadheadRatePerMile.toFixed(2)}/mile only on miles beyond
+      Collection positioning is charged at \xA3${c.deadheadRatePerMile.toFixed(2)}/mile only on miles beyond
       ${c.freeCollectionRadiusMiles} from ${c.basePostcode}. Tolls, parking and waiting time after
-      ${c.freeWaitingMinutes} free minutes (£${c.waitingRatePerHour}/hour) are billed separately.
+      ${c.freeWaitingMinutes} free minutes (\xA3${c.waitingRatePerHour}/hour) are billed separately.
       Ferry crossings, Northern Ireland and the Scottish islands are priced manually on request.
     </p>
   </div>
@@ -925,7 +882,7 @@ footer .brand{color:#fff;margin-bottom:10px}
       </div>
       <div class="field">
         <label for="phone">Phone <span class="req">*</span></label>
-        <input id="phone" name="phone" type="tel" autocomplete="tel" required placeholder="07…">
+        <input id="phone" name="phone" type="tel" autocomplete="tel" required placeholder="07\u2026">
       </div>
     </div>
 
@@ -981,22 +938,22 @@ footer .brand{color:#fff;margin-bottom:10px}
         <label for="loading">Loading help</label>
         <select id="loading" name="loading">
           <option value="kerbside">Kerbside</option>
-          <option value="driverHelps">Driver helps (+£${c.loadingAddOns.driverHelps})</option>
-          <option value="twoPersonCrew">2-person crew (+£${c.loadingAddOns.twoPersonCrew})</option>
+          <option value="driverHelps">Driver helps (+\xA3${c.loadingAddOns.driverHelps})</option>
+          <option value="twoPersonCrew">2-person crew (+\xA3${c.loadingAddOns.twoPersonCrew})</option>
         </select>
       </div>
     </div>
 
     <div class="row two">
       <div class="field">
-        <label for="extraDrops">Extra drops (£${c.extraDropFee} each)</label>
+        <label for="extraDrops">Extra drops (\xA3${c.extraDropFee} each)</label>
         <input id="extraDrops" name="extraDrops" type="number" min="0" max="10" step="1" value="0" inputmode="numeric">
       </div>
       <div class="field">
         <label>Central London</label>
         <label class="check" for="congestion">
           <input id="congestion" name="congestion" type="checkbox" value="yes">
-          <span>Congestion Charge applies (+£${c.londonCongestionCharge})</span>
+          <span>Congestion Charge applies (+\xA3${c.londonCongestionCharge})</span>
         </label>
       </div>
     </div>
@@ -1011,7 +968,7 @@ footer .brand{color:#fff;margin-bottom:10px}
 
     <p class="muted" style="margin-top:16px">Prefer to talk it through? Send the same details straight to us on WhatsApp.</p>
     <a id="waQuote" class="btn btn-wa" style="width:100%" href="${wa}" rel="noopener">Send Quote on WhatsApp</a>
-    <p class="muted" style="margin-top:10px">Bulky-item photos can be attached directly in WhatsApp — usually the fastest way to an accurate price.</p>
+    <p class="muted" style="margin-top:10px">Bulky-item photos can be attached directly in WhatsApp \u2014 usually the fastest way to an accurate price.</p>
   </form>
 </div></section>
 
@@ -1020,10 +977,11 @@ footer .brand{color:#fff;margin-bottom:10px}
     <div class="eyebrow">What we move</div>
     <h2>Built for trade, trusted by households</h2>
   </div>
+  <div class="photo" style="background-image:url('https://raw.githubusercontent.com/githubsj123/midline-courier/284d1146f390438b9887942fa355d78c4e2ab068/driver-loading.png');margin-bottom:18px" role="img" aria-label="Midline Courier driver unloading boxes from a high-top van"></div>
   <div class="grid three">
-    <div class="tile"><span class="ico">📦</span><h3>B2B freight</h3><p>Pallets, stock transfers and machinery parts between Midlands units. Booked slots, proof of delivery, one invoice.</p></div>
-    <div class="tile"><span class="ico">🛋️</span><h3>Man &amp; van</h3><p>Flat-pack furniture, appliances and house moves with a driver who helps, not just drives.</p></div>
-    <div class="tile"><span class="ico">🛣️</span><h3>Long-distance</h3><p>Planned UK-wide runs. One van, one driver, one price — no relay handovers and no surprise re-quotes.</p></div>
+    <div class="tile"><span class="ico">\u{1F4E6}</span><h3>B2B freight</h3><p>Pallets, stock transfers and machinery parts between Midlands units. Booked slots, proof of delivery, one invoice.</p></div>
+    <div class="tile"><span class="ico">\u{1F6CB}\uFE0F</span><h3>Man &amp; van</h3><p>Flat-pack furniture, appliances and house moves with a driver who helps, not just drives.</p></div>
+    <div class="tile"><span class="ico">\u{1F6E3}\uFE0F</span><h3>Long-distance</h3><p>Planned UK-wide runs. One van, one driver, one price \u2014 no relay handovers and no surprise re-quotes.</p></div>
   </div>
 </div></section>
 
@@ -1070,7 +1028,7 @@ footer .brand{color:#fff;margin-bottom:10px}
 
 <section id="capacity"><div class="wrap">
   <div class="sec-head"><h2>LWB High-Top capacity</h2>
-  <p class="muted">A long-wheelbase high-top van carries more than a standard panel van — and takes taller loads standing up.</p></div>
+  <p class="muted">A long-wheelbase high-top van carries more than a standard panel van \u2014 and takes taller loads standing up.</p></div>
   <!-- EDITABLE: LWB High-Top capacity. Change the figures in this table to match your van. -->
   <div class="cap"><table>
     <thead><tr><th>Dimension</th><th>Capacity</th></tr></thead>
@@ -1078,8 +1036,8 @@ footer .brand{color:#fff;margin-bottom:10px}
       <tr><td>Load length</td><td>Approx. 4.0 m</td></tr>
       <tr><td>Load width</td><td>Approx. 1.75 m</td></tr>
       <tr><td>Internal height</td><td>Approx. 1.9 m (stand-up)</td></tr>
-      <tr><td>Payload</td><td>Approx. 1,200–1,400 kg</td></tr>
-      <tr><td>Volume</td><td>Approx. 13–15 m³</td></tr>
+      <tr><td>Payload</td><td>Approx. 1,200\u20131,400 kg</td></tr>
+      <tr><td>Volume</td><td>Approx. 13\u201315 m\xB3</td></tr>
       <tr><td>Typical loads</td><td>Pallets, flat-pack furniture, appliances, shop fittings, event kit, machinery parts</td></tr>
     </tbody>
   </table></div>
@@ -1089,18 +1047,18 @@ footer .brand{color:#fff;margin-bottom:10px}
 <section id="coverage"><div class="wrap">
   <div class="sec-head"><h2>Where we cover</h2></div>
   <ul class="plain">
-    <li><strong>Wolverhampton</strong> — our base. Collections and deliveries across the borough.</li>
-    <li><strong>West Midlands</strong> — Birmingham, Dudley, Walsall, Sandwell, Solihull, Coventry and the surrounding towns.</li>
-    <li><strong>UK-wide runs</strong> — pre-booked long-distance work, planned around your date.</li>
+    <li><strong>Wolverhampton</strong> \u2014 our base. Collections and deliveries across the borough.</li>
+    <li><strong>West Midlands</strong> \u2014 Birmingham, Dudley, Walsall, Sandwell, Solihull, Coventry and the surrounding towns.</li>
+    <li><strong>UK-wide runs</strong> \u2014 pre-booked long-distance work, planned around your date.</li>
   </ul>
-  <div class="notice"><strong>Priced manually on request:</strong> ferry crossings, Northern Ireland and the Scottish islands. Tolls, parking and waiting time after ${c.freeWaitingMinutes} free minutes (£${c.waitingRatePerHour}/hour) are billed separately.</div>
+  <div class="notice"><strong>Priced manually on request:</strong> ferry crossings, Northern Ireland and the Scottish islands. Tolls, parking and waiting time after ${c.freeWaitingMinutes} free minutes (\xA3${c.waitingRatePerHour}/hour) are billed separately.</div>
 </div></section>
 
 <section id="payments"><div class="wrap">
   <div class="sec-head"><h2>Payment &amp; insurance</h2></div>
   <ul class="plain">
     <li>Hire-and-reward insurance held, with goods-in-transit and public liability cover in place.</li>
-    <li>Domestic jobs: 25%–50% deposit to secure the booking, with the balance due on loading.</li>
+    <li>Domestic jobs: 25%\u201350% deposit to secure the booking, with the balance due on loading.</li>
     <li>First-time B2B customers: 100% upfront.</li>
     <li>Free cancellation and free changes with 24+ hours' notice.</li>
   </ul>
@@ -1111,7 +1069,7 @@ footer .brand{color:#fff;margin-bottom:10px}
   <div class="sec-head">
     <div class="eyebrow">Popular runs</div>
     <h2>Routes we drive every week</h2>
-    <p class="muted">Fixed prices on the runs we know best — no guessing, no re-quotes.</p>
+    <p class="muted">Fixed prices on the runs we know best \u2014 no guessing, no re-quotes.</p>
   </div>
   <div class="grid three">
     <div class="tile"><h3>Wolverhampton to Birmingham</h3><p>Pre-booked LWB runs between the Black Country and Birmingham city centre, with proof of delivery.</p></div>
@@ -1122,10 +1080,10 @@ footer .brand{color:#fff;margin-bottom:10px}
 
 <section id="faq"><div class="wrap">
   <div class="sec-head"><h2>Common questions</h2></div>
-  <details><summary>How much notice do you need?</summary><p>At least ${c.defaultLeadHours} hours. This is a pre-booked service, not an on-demand one — that's how we keep the price fixed and the van available.</p></details>
+  <details><summary>How much notice do you need?</summary><p>At least ${c.defaultLeadHours} hours. This is a pre-booked service, not an on-demand one \u2014 that's how we keep the price fixed and the van available.</p></details>
   <details><summary>Is the price on this page the final price?</summary><p>It's a working estimate based on road miles and the options you pick. We confirm the final figure before we load, and it doesn't change afterwards unless the job itself changes.</p></details>
-  <details><summary>What isn't included?</summary><p>Tolls, parking, waiting time beyond ${c.freeWaitingMinutes} free minutes (£${c.waitingRatePerHour}/hour), and ferry crossings. Northern Ireland and the Scottish islands are quoted manually.</p></details>
-  <details><summary>Are you insured?</summary><p>Yes — hire-and-reward insurance held, with goods-in-transit and public liability cover in place.</p></details>
+  <details><summary>What isn't included?</summary><p>Tolls, parking, waiting time beyond ${c.freeWaitingMinutes} free minutes (\xA3${c.waitingRatePerHour}/hour), and ferry crossings. Northern Ireland and the Scottish islands are quoted manually.</p></details>
+  <details><summary>Are you insured?</summary><p>Yes \u2014 hire-and-reward insurance held, with goods-in-transit and public liability cover in place.</p></details>
   <details><summary>Can I cancel?</summary><p>Free cancellation and free changes with 24+ hours' notice.</p></details>
 </div></section>
 
@@ -1137,7 +1095,7 @@ footer .brand{color:#fff;margin-bottom:10px}
     <p>We collect only what we need to quote and run your job: your name, phone number, email address, collection and delivery addresses and postcodes, preferred date and time, and any notes you send us.</p>
     <ul class="plain">
       <li>Your details are used to prepare your quote, arrange the job and keep you updated. We do not sell your data.</li>
-      <li>Quote requests are emailed to us through a transactional email provider. Postcode lookups are sent to a public postcode service and route calculations to a routing service — in both cases only the postcodes, never your name or contact details.</li>
+      <li>Quote requests are emailed to us through a transactional email provider. Postcode lookups are sent to a public postcode service and route calculations to a routing service \u2014 in both cases only the postcodes, never your name or contact details.</li>
       <li>We keep job records only as long as needed for accounting, insurance and legal obligations.</li>
       <li>You can ask us to correct or delete your details at any time by emailing <a href="mailto:${c.email}">${c.email}</a>.</li>
     </ul>
@@ -1150,8 +1108,8 @@ footer .brand{color:#fff;margin-bottom:10px}
   <a class="btn btn-wa" href="${wa}" rel="noopener">WhatsApp</a>
 </div>
 
-<script>var WORKER_CONFIG = ${JSON.stringify(c)};</script>
-<script src="https://unpkg.com/leaflet@1.9.4/dist/leaflet.js"></script>
+<script>var WORKER_CONFIG = ${JSON.stringify(c)};<\/script>
+<script src="https://unpkg.com/leaflet@1.9.4/dist/leaflet.js"><\/script>
 <script>
 (function () {
   "use strict";
@@ -1160,7 +1118,7 @@ footer .brand{color:#fff;margin-bottom:10px}
   var map = null, routeLine = null, pinA = null, pinB = null;
 
   function $(id) { return document.getElementById(id); }
-  function money(n) { var v = Math.round(n * 100) / 100; return "£" + (v % 1 === 0 ? String(v) : v.toFixed(2)); }
+  function money(n) { var v = Math.round(n * 100) / 100; return "\xA3" + (v % 1 === 0 ? String(v) : v.toFixed(2)); }
   function pad(n) { return (n < 10 ? "0" : "") + n; }
   function leadDate() {
     var d = new Date(Date.now() + (cfg.defaultLeadHours || 48) * 3600000);
@@ -1276,7 +1234,7 @@ footer .brand{color:#fff;margin-bottom:10px}
     lines.push(["Base journey (" + state.miles.toFixed(1) + " mi)", base]);
     var lf = (cfg.loadingAddOns && cfg.loadingAddOns[loading]) || 0;
     if (lf > 0) { lines.push([loading === "twoPersonCrew" ? "2-person crew" : "Driver helps", lf]); }
-    if (drops > 0) { lines.push(["Extra drops × " + drops, drops * cfg.extraDropFee]); }
+    if (drops > 0) { lines.push(["Extra drops \xD7 " + drops, drops * cfg.extraDropFee]); }
     if ($("calcCongestion").checked) { lines.push(["Central London Congestion Charge", cfg.londonCongestionCharge]); }
     if (state.collectionMiles > cfg.freeCollectionRadiusMiles) {
       lines.push(["Collection positioning (" + state.collectionMiles.toFixed(1) + " mi)", state.collectionFee]);
@@ -1291,9 +1249,9 @@ footer .brand{color:#fff;margin-bottom:10px}
     var low = Math.round(c.sub);
     var high = Math.ceil((c.sub * 1.15) / 5) * 5;
     if (high < low) { high = low; }
-    $("calcTotal").textContent = money(low) + " – " + money(high);
+    $("calcTotal").textContent = money(low) + " \u2013 " + money(high);
     var dist = "~" + state.miles.toFixed(1) + " road miles";
-    if (state.minutes > 0) { dist += " · about " + state.minutes + " min drive"; }
+    if (state.minutes > 0) { dist += " \xB7 about " + state.minutes + " min drive"; }
     $("calcDistance").textContent = dist;
     var ul = $("calcLines"); ul.innerHTML = "";
     for (var i = 0; i < c.lines.length; i++) {
@@ -1385,7 +1343,7 @@ footer .brand{color:#fff;margin-bottom:10px}
     var status = $("calcStatus");
     if (!from || !to) { setStatus(status, "Enter both a collection and a delivery postcode.", "err"); return; }
     var btn = $("calcBtn"); btn.disabled = true;
-    setStatus(status, "Calculating your route…", "");
+    setStatus(status, "Calculating your route\u2026", "");
     fetch("/api/route", {
       method: "POST",
       headers: { "Content-Type": "application/json" },
@@ -1398,7 +1356,7 @@ footer .brand{color:#fff;margin-bottom:10px}
         state.minutes = o.body.minutes || 0;
         state.collectionMiles = o.body.collectionMiles || 0;
         state.collectionFee = o.body.collectionFee || 0;
-        setStatus(status, "Route applied — price updated.", "ok");
+        setStatus(status, "Route applied \u2014 price updated.", "ok");
         $("chipMiles").textContent = state.miles.toFixed(1) + " miles";
         $("chipTime").textContent = "about " + state.minutes + " min";
         drawRoute(o.body.geometry, from, to);
@@ -1444,13 +1402,13 @@ footer .brand{color:#fff;margin-bottom:10px}
     data.set("congestion", $("calcCongestion").checked ? "yes" : "no");
 
     btn.disabled = true;
-    setStatus(status, "Sending your quote request…", "");
+    setStatus(status, "Sending your quote request\u2026", "");
 
     fetch("/api/quote", { method: "POST", body: data })
       .then(function (r) { return r.json().then(function (b) { return { ok: r.ok, body: b }; }); })
       .then(function (o) {
         if (!o.ok) { throw new Error((o.body && o.body.error) || "Something went wrong."); }
-        setStatus(status, "Thanks " + name + " — your request is in. We'll come back with a confirmed price and slot.", "ok");
+        setStatus(status, "Thanks " + name + " \u2014 your request is in. We'll come back with a confirmed price and slot.", "ok");
         form.reset();
         $("calcDate").value = leadDate();
         $("preferredDate").value = leadDate();
@@ -1497,39 +1455,29 @@ footer .brand{color:#fff;margin-bottom:10px}
     showError("The calculator could not start. Please call or WhatsApp " + cfg.phoneDisplay + " for a price.");
   }
 })();
-</script>
+<\/script>
 </body>
 </html>`;
 }
-
-/* --------------------------- static files ------------------------- */
-
+__name(renderPage, "renderPage");
 function robotsTxt() {
   return "User-agent: *\nAllow: /\nDisallow: /api/\n\nSitemap: " + SITE_URL + "/sitemap.xml\n";
 }
-
+__name(robotsTxt, "robotsTxt");
 function sitemapXml() {
-  return (
-    '<?xml version="1.0" encoding="UTF-8"?>' +
-    '<urlset xmlns="http://www.sitemaps.org/schemas/sitemap/0.9">' +
-    "<url><loc>" + SITE_URL + "/</loc><changefreq>weekly</changefreq><priority>1.0</priority></url>" +
-    "</urlset>"
-  );
+  return '<?xml version="1.0" encoding="UTF-8"?><urlset xmlns="http://www.sitemaps.org/schemas/sitemap/0.9"><url><loc>' + SITE_URL + "/</loc><changefreq>weekly</changefreq><priority>1.0</priority></url></urlset>";
 }
-
-/* ------------------------------ router ---------------------------- */
-
-export default {
+__name(sitemapXml, "sitemapXml");
+var index_default = {
   async fetch(request, env) {
     const url = new URL(request.url);
-
     if (request.method === "GET" && url.pathname === "/") {
       return new Response(renderPage(), {
         status: 200,
         headers: {
           "content-type": "text/html; charset=utf-8",
-          "cache-control": "public, max-age=0, must-revalidate",
-        },
+          "cache-control": "public, max-age=0, must-revalidate"
+        }
       });
     }
     if (request.method === "GET" && url.pathname === "/robots.txt") {
@@ -1567,7 +1515,11 @@ export default {
     }
     return new Response("Not Found", {
       status: 404,
-      headers: { "content-type": "text/plain; charset=utf-8" },
+      headers: { "content-type": "text/plain; charset=utf-8" }
     });
-  },
+  }
 };
+export {
+  index_default as default
+};
+//# sourceMappingURL=index.js.map
