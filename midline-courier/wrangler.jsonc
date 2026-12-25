@@ -1,0 +1,8 @@
+{
+  "name": "midline-courier",
+  "main": "src/index.js",
+  "compatibility_date": "2026-12-23",
+  "kv_namespaces": [
+    { "binding": "BOOKINGS", "id": "8d969710be5b44a5a72bfb3c365e0a86" }
+  ]
+}
